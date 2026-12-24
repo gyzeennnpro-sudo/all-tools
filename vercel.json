@@ -2,8 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "api/[...path].js": {
-      "memory": 3008,
-      "maxDuration": 300,
+      "memory": 2048,
+      "maxDuration": 60,
       "includeFiles": "bin/**"
     }
   },
