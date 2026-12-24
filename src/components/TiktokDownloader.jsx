@@ -1,9 +1,14 @@
 import { useEffect, useState } from 'react'
 import { downloadVideo } from '../services/downloaderApi'
 import gyzenIcon from '../assets/gyzen-icon.png'
+import DownloaderHeader from './DownloaderHeader'
+import DownloaderProfile from './DownloaderProfile'
 
 const API_URL =
-  import.meta.env.VITE_API_URL || 'http://localhost:3000'
+  import.meta.env.VITE_API_URL ||
+  (['localhost', '127.0.0.1'].includes(window.location.hostname)
+    ? 'http://localhost:3000'
+    : '')
 
 function formatCount(value) {
   const number = Number(value) || 0
@@ -17,7 +22,7 @@ function fileUrl(path) {
   const relative = path
     .replace(/^downloads[\\/]/, '')
     .replaceAll('\\', '/')
-  return `${API_URL}/api/files/${relative}`
+  return `${API_URL}/api/files/${relative.split('/').map(encodeURIComponent).join('/')}`
 }
 
 function formatDuration(seconds) {
@@ -34,17 +39,39 @@ function formatBytes(bytes) {
   return `${bytes} B`
 }
 
+function fileNameFromPath(path, fallback = 'download') {
+  return path?.replaceAll('\\', '/').split('/').pop() || fallback
+}
+
+function folderFromPath(path) {
+  const normalized = (path || '').replaceAll('\\', '/')
+  const index = normalized.lastIndexOf('/')
+  return index === -1 ? '' : normalized.slice(0, index)
+}
+
+function saveBlob(blob, filename) {
+  const objectUrl = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = objectUrl
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+}
+
 function FormatCard({ file, label, duration, selected, onSelect }) {
-  const [size, setSize] = useState('')
+  const [fetchedSize, setFetchedSize] = useState('')
+  const size = file?.size ? formatBytes(Number(file.size)) : fetchedSize
 
   useEffect(() => {
-    if (!file?.url) return
+    if (file?.size || !file?.url) return
 
     let active = true
     fetch(file.url, { method: 'HEAD' })
       .then((response) => {
         if (active && response.ok) {
-          setSize(formatBytes(Number(response.headers.get('content-length'))))
+          setFetchedSize(formatBytes(Number(response.headers.get('content-length'))))
         }
       })
       .catch(() => {})
@@ -52,7 +79,7 @@ function FormatCard({ file, label, duration, selected, onSelect }) {
     return () => {
       active = false
     }
-  }, [file?.url])
+  }, [file?.url, file?.size])
 
   const extension = file.type === 'audio' ? 'MP3' : 'MP4'
 
@@ -76,22 +103,36 @@ function FormatCard({ file, label, duration, selected, onSelect }) {
   )
 }
 
-export default function TiktokDownloaderPage() {
+export default function TiktokDownloader() {
   const [url, setUrl] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState(null)
   const [selectedFormat, setSelectedFormat] = useState('')
   const [zipping, setZipping] = useState(false)
+  const [downloadingPath, setDownloadingPath] = useState('')
+
+  useEffect(() => {
+    document.title = 'TikTok Downloader • All Tools GYZN'
+  }, [])
 
   const handleSubmit = async (event) => {
     event.preventDefault()
     setError('')
     setResult(null)
+    setSelectedFormat('')
 
     try {
       const parsed = new URL(url.trim())
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error()
+      const hostname = parsed.hostname.toLowerCase()
+      const isTikTokHost =
+        hostname === 'tiktok.com' ||
+        hostname.endsWith('.tiktok.com') ||
+        hostname === 'vm.tiktok.com' ||
+        hostname === 'vt.tiktok.com'
+      if (!['http:', 'https:'].includes(parsed.protocol) || !isTikTokHost) {
+        throw new Error()
+      }
     } catch {
       setError('Masukkan URL TikTok yang diawali http:// atau https://')
       return
@@ -105,7 +146,7 @@ export default function TiktokDownloaderPage() {
         (file) => file.type?.startsWith('video_') || file.type === 'audio',
       )
       setSelectedFormat(firstFormat?.type || '')
-      if (!response.result) setError('Galion tidak mengembalikan hasil.')
+      if (!response.result) setError('Server tidak mengembalikan hasil.')
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -121,28 +162,53 @@ export default function TiktokDownloaderPage() {
     url: fileUrl(file.path),
   }))
   const cover = files.find((file) => file.type === 'cover')
+  const coverUrl = cover?.url || metadata.thumbnail || null
   const imageFiles = files.filter((file) => file.type?.startsWith('image_'))
   const formatFiles = files.filter(
     (file) => file.type?.startsWith('video_') || file.type === 'audio',
   )
   const selectedFile =
     formatFiles.find((file) => file.type === selectedFormat) || formatFiles[0]
+  const audioFile = formatFiles.find((file) => file.type === 'audio')
+
+  const downloadFile = async (file, fallbackName) => {
+    if (!file?.url || downloadingPath) return
+    setError('')
+    setDownloadingPath(file.path || file.url)
+    try {
+      const response = await fetch(file.url)
+      if (!response.ok) throw new Error('Gagal mengunduh file. Coba lagi.')
+      const blob = await response.blob()
+      saveBlob(blob, fileNameFromPath(file.path, fallbackName))
+    } catch (requestError) {
+      setError(requestError.message || 'Gagal mengunduh file.')
+    } finally {
+      setDownloadingPath('')
+    }
+  }
 
   const downloadPhotoZip = async () => {
     if (!imageFiles.length || zipping) return
+    setError('')
     setZipping(true)
 
     try {
-      for (const image of imageFiles) {
-        const link = document.createElement('a')
-        link.href = image.url
-        link.download = image.path.split(/[\\/]/).pop() || 'tiktok-photo.jpg'
-        link.target = '_blank'
-        document.body.appendChild(link)
-        link.click()
-        link.remove()
-        await new Promise((resolve) => setTimeout(resolve, 250))
+      const folder = result?.outputDir || folderFromPath(imageFiles[0]?.path)
+      if (!folder) throw new Error('Folder foto tidak ditemukan.')
+      const response = await fetch(`${API_URL}/api/zip?path=${encodeURIComponent(folder)}`)
+      if (!response.ok) {
+        let message = 'Gagal membuat file ZIP.'
+        try {
+          const data = await response.json()
+          if (data?.error) message = data.error
+        } catch {}
+        throw new Error(message)
       }
+      const blob = await response.blob()
+      const zipName = `${folder.split('/').filter(Boolean).pop() || 'tiktok'}.zip`
+      saveBlob(blob, zipName)
+    } catch (requestError) {
+      setError(requestError.message || 'Gagal membuat file ZIP.')
     } finally {
       setZipping(false)
     }
@@ -150,10 +216,11 @@ export default function TiktokDownloaderPage() {
 
   return (
     <main className="downloader-page">
-      <header className="downloader-page-header">
-        <a className="page-back" href="/" aria-label="Kembali">←</a>
-        <h1>TikTok Downloader</h1>
-      </header>
+      <DownloaderHeader
+        title="TikTok Downloader"
+        subtitle="Khusus konten TikTok — unduh video, foto, slideshow, dan MP3."
+        platform="TikTok"
+      />
 
       <img className="gyzen-page-icon" src={gyzenIcon} alt="Gyzen" />
 
@@ -163,6 +230,7 @@ export default function TiktokDownloaderPage() {
           onChange={(event) => setUrl(event.target.value)}
           placeholder="Tempel URL video TikTok"
           aria-label="URL video TikTok"
+          disabled={loading}
         />
       </form>
 
@@ -171,8 +239,14 @@ export default function TiktokDownloaderPage() {
         type="submit"
         form="tiktok-download-form"
         disabled={loading}
+        aria-busy={loading}
       >
-        {loading ? 'Memproses...' : 'Download'}
+        {loading ? (
+          <>
+            <span className="loading-spinner" aria-hidden="true" />
+            Memproses...
+          </>
+        ) : 'Download'}
       </button>
 
       {error && <p className="downloader-error" role="alert">{error}</p>}
@@ -181,28 +255,41 @@ export default function TiktokDownloaderPage() {
         <section className="downloader-result">
           {imageFiles.length > 0 ? (
             <div className="tiktok-photo-layout">
-              <div className="downloader-profile photo-profile">
-                {author.avatar ? <img src={author.avatar} alt="" /> : <span>{(author.unique_id || 'T')[0].toUpperCase()}</span>}
-                <div>
-                  <strong>{author.nickname || author.unique_id || 'unknown'}</strong>
-                  <p>@{author.unique_id || 'unknown'}</p>
-                </div>
-              </div>
+              <DownloaderProfile author={author} fallbackName="tiktok" className="photo-profile" />
 
               <div className="photo-actions">
-                <button type="button" onClick={downloadPhotoZip}>
+                <button type="button" onClick={downloadPhotoZip} disabled={zipping}>
                   <span className="photo-action-icon">▣</span>
-                  <span>{zipping ? 'Menyiapkan...' : 'Download all items as ZIP'}<small>HD, no watermark</small></span>
+                  <span>
+                    {zipping ? (
+                      <>
+                        <span className="loading-spinner" aria-hidden="true" />
+                        Menyiapkan...
+                      </>
+                    ) : 'Download all items as ZIP'}
+                    <small>HD, no watermark</small>
+                  </span>
                 </button>
                 <button type="button" disabled>
                   <span className="photo-action-icon">▷</span>
                   <span>Download as video<small>Convert your slides as MP4</small></span>
                 </button>
-                {formatFiles.find((file) => file.type === 'audio') && (
-                  <a href={formatFiles.find((file) => file.type === 'audio').url} download target="_blank" rel="noreferrer">
+                {audioFile && (
+                  <button
+                    type="button"
+                    onClick={() => downloadFile(audioFile, 'tiktok-audio.mp3')}
+                    disabled={Boolean(downloadingPath)}
+                  >
                     <span className="photo-action-icon">♫</span>
-                    <span>Download MP3</span>
-                  </a>
+                    <span>
+                      {downloadingPath === audioFile.path ? (
+                        <>
+                          <span className="loading-spinner" aria-hidden="true" />
+                          Menyiapkan...
+                        </>
+                      ) : 'Download MP3'}
+                    </span>
+                  </button>
                 )}
               </div>
 
@@ -211,28 +298,35 @@ export default function TiktokDownloaderPage() {
                   <div className="photo-slide" key={image.path}>
                     <img src={image.url} alt={`Slide ${index + 1}`} />
                     <span className="photo-count">{String(index + 1).padStart(2, '0')}/{String(imageFiles.length).padStart(2, '0')}</span>
-                    <a className="photo-download-slide" href={image.url} download target="_blank" rel="noreferrer">
-                      ↓ <span>Download this slide</span>
-                    </a>
+                    <button
+                      type="button"
+                      className="photo-download-slide"
+                      onClick={() => downloadFile(image, `tiktok-photo-${index + 1}.jpg`)}
+                      disabled={Boolean(downloadingPath)}
+                    >
+                      {downloadingPath === image.path ? (
+                        <>
+                          <span className="loading-spinner" aria-hidden="true" />
+                          Menyiapkan...
+                        </>
+                      ) : (
+                        <>↓ <span>Download this slide</span></>
+                      )}
+                    </button>
                   </div>
                 ))}
               </div>
             </div>
           ) : (
             <>
+              <DownloaderProfile author={author} fallbackName="tiktok" className="result-profile" />
+
               {selectedFile?.type?.startsWith('video_') && selectedFile.url ? (
-                <video className="downloader-video-preview" src={selectedFile.url} poster={cover?.url} controls playsInline preload="metadata" />
+                <video key={selectedFile.url} className="downloader-video-preview" src={selectedFile.url} poster={coverUrl} controls playsInline preload="metadata" />
               ) : (
-                cover?.url && <img className="downloader-cover downloader-cover-preview" src={cover.url} alt="Thumbnail video" />
+                coverUrl && <img className="downloader-cover downloader-cover-preview" src={coverUrl} alt="Thumbnail video" />
               )}
 
-              <div className="downloader-profile">
-                {author.avatar ? <img src={author.avatar} alt="" /> : <span>{(author.unique_id || 'T')[0].toUpperCase()}</span>}
-                <div>
-                  <strong>@{author.unique_id || 'unknown'}</strong>
-                  {author.nickname && <p>{author.nickname}</p>}
-                </div>
-              </div>
               {metadata.title && <p className="downloader-caption">{metadata.title}</p>}
               <div className="downloader-stats">
                 <div><strong>{formatCount(stats.plays)}</strong><span>PLAYS</span></div>
@@ -251,7 +345,21 @@ export default function TiktokDownloaderPage() {
                     return <FormatCard key={`${file.type}-${file.path}`} file={file} label={label} duration={metadata.duration} selected={selectedFile?.type === file.type} onSelect={() => setSelectedFormat(file.type)} />
                   })}
                 </div>
-                {selectedFile?.url && <a className="format-download" href={selectedFile.url} download target="_blank" rel="noreferrer">Download {selectedFile.type === 'audio' ? 'MP3' : 'MP4'}</a>}
+                {selectedFile?.url && (
+                  <button
+                    type="button"
+                    className="format-download"
+                    onClick={() => downloadFile(selectedFile, selectedFile.type === 'audio' ? 'tiktok-audio.mp3' : 'tiktok.mp4')}
+                    disabled={Boolean(downloadingPath)}
+                  >
+                    {downloadingPath === selectedFile.path ? (
+                      <>
+                        <span className="loading-spinner" aria-hidden="true" />
+                        Menyiapkan file...
+                      </>
+                    ) : `Download ${selectedFile.type === 'audio' ? 'MP3' : 'MP4'}`}
+                  </button>
+                )}
               </div>
             </>
           )}

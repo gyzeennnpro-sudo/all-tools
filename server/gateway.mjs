@@ -1,0 +1,900 @@
+import crypto from 'node:crypto'
+import os from 'node:os'
+import path from 'node:path'
+import { Readable } from 'node:stream'
+import express from 'express'
+import cors from 'cors'
+import archiver from 'archiver'
+import fs from 'fs-extra'
+import { rateLimit } from 'express-rate-limit'
+import { get as getBlob, head as headBlob, list as listBlobs, put as putBlob } from '@vercel/blob'
+
+import { PlatformManager } from './galion-universal-downloader/src/core/PlatformManager.js'
+import { TikTokPlatform } from './galion-universal-downloader/src/platforms/TikTokPlatform.js'
+import { InstagramPlatform } from './galion-universal-downloader/src/platforms/InstagramPlatform.js'
+import { YoutubePlatform } from './galion-universal-downloader/src/platforms/YoutubePlatform.js'
+import {
+  YTDLP_FILE_MARKER,
+  formatYtDlpError,
+  resolveFfmpegPath,
+  resolveYtDlpPath,
+  runYtDlp,
+} from './galion-universal-downloader/src/core/YtDlpHelper.js'
+
+const SUPPORTED_PLATFORMS = ['tiktok', 'instagram', 'youtube']
+const MULTIPART_THRESHOLD = 8 * 1024 * 1024
+const MAX_BLOB_FILE_SIZE = 500 * 1024 * 1024
+
+function isValidHttpUrl(value) {
+  try {
+    const url = new URL(value)
+    return ['http:', 'https:'].includes(url.protocol)
+  } catch {
+    return false
+  }
+}
+
+function isYouTubeUrl(value) {
+  try {
+    const url = new URL(value)
+    const host = url.hostname.toLowerCase()
+    return ['http:', 'https:'].includes(url.protocol) &&
+      (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be')
+  } catch {
+    return false
+  }
+}
+
+function isSingleYouTubeVideoUrl(value) {
+  if (!isYouTubeUrl(value)) return false
+  try {
+    const parsed = new URL(value)
+    const host = parsed.hostname.toLowerCase()
+    if (host === 'youtu.be') return Boolean(parsed.pathname.split('/').filter(Boolean)[0])
+    if (parsed.pathname === '/playlist') return false
+    if (/^\/(?:@|channel\/|c\/)/.test(parsed.pathname)) return false
+    if (parsed.searchParams.get('v')) return true
+    return /\/(?:shorts|embed|live)\/[a-zA-Z0-9_-]{11}/.test(parsed.pathname)
+  } catch {
+    return false
+  }
+}
+
+function getYouTubeVideoId(value) {
+  try {
+    const parsed = new URL(value)
+    if (parsed.hostname.toLowerCase() === 'youtu.be') {
+      return parsed.pathname.split('/').filter(Boolean)[0] || null
+    }
+    const v = parsed.searchParams.get('v')
+    if (v) return v
+    const match = parsed.pathname.match(/\/(?:shorts|embed|live)\/([a-zA-Z0-9_-]{11})/)
+    return match?.[1] || null
+  } catch {
+    return null
+  }
+}
+
+function scoreVideoFormat(format) {
+  let score = 0
+  const ext = format.ext
+  const vcodec = String(format.vcodec || '')
+  if (ext === 'mp4') score += 4
+  else if (ext === 'webm') score += 2
+  if (format.protocol === 'https') score += 3
+  if (vcodec.startsWith('avc1')) score += 3
+  else if (vcodec.startsWith('vp9') || vcodec.startsWith('vp09')) score += 2
+  else if (vcodec.startsWith('av01')) score += 1
+  if (format.acodec && format.acodec !== 'none') score += 2
+  return score
+}
+
+function inferMediaType(filePath) {
+  const ext = path.extname(filePath).toLowerCase()
+  if (['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif'].includes(ext)) return 'image'
+  if (ext === '.mp3' || ext === '.m4a' || ext === '.aac' || ext === '.wav' || ext === '.ogg') return 'audio'
+  if (['.mp4', '.webm', '.mkv', '.mov', '.m4v'].includes(ext)) return 'video'
+  return 'file'
+}
+
+function isInsideRoot(root, target) {
+  const resolvedRoot = path.resolve(root)
+  const resolvedTarget = path.resolve(target)
+  return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(resolvedRoot + path.sep)
+}
+
+function sanitizeRelativePath(value) {
+  const normalized = String(value || '')
+    .replaceAll('\\', '/')
+    .replace(/^\/+/, '')
+    .replace(/^downloads\//, '')
+    .replace(/\/+$/, '')
+  if (!normalized || normalized.includes('\0')) return null
+  const segments = normalized.split('/')
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) return null
+  return segments.join('/')
+}
+
+function setZipHeaders(res, zipName) {
+  const fallbackName = zipName.replace(/[^\x20-\x7E]/g, '_').replaceAll('"', '')
+  res.setHeader('Content-Type', 'application/zip')
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${fallbackName}"; filename*=UTF-8''${encodeURIComponent(zipName)}`,
+  )
+}
+
+function prepareBundledBinaries() {
+  if (process.platform !== 'linux') return
+  const ytdlpPath = resolveYtDlpPath()
+  const ffmpegPath = resolveFfmpegPath()
+  const dirs = []
+  if (ytdlpPath !== 'yt-dlp') {
+    dirs.push(path.dirname(ytdlpPath))
+    if (!process.env.YTDLP_PATH) process.env.YTDLP_PATH = ytdlpPath
+  }
+  if (ffmpegPath !== 'ffmpeg') {
+    dirs.push(path.dirname(ffmpegPath))
+    if (!process.env.FFMPEG_PATH) process.env.FFMPEG_PATH = ffmpegPath
+  }
+  if (dirs.length) {
+    const uniqueDirs = [...new Set(dirs)]
+    const currentPath = process.env.PATH || ''
+    process.env.PATH = [...uniqueDirs, currentPath].filter(Boolean).join(path.delimiter)
+  }
+}
+
+function normalizeAnalyze(data) {
+  const find = (keys) => {
+    const queue = [data]
+    while (queue.length) {
+      const value = queue.shift()
+      if (!value || typeof value !== 'object') continue
+      for (const [key, item] of Object.entries(value)) {
+        if (keys.includes(key) && item != null) return item
+        if (item && typeof item === 'object') queue.push(item)
+      }
+    }
+    return undefined
+  }
+
+  return {
+    title: find(['title', 'name']) || null,
+    thumbnail: find(['thumbnail', 'thumbnailUrl', 'cover', 'image']) || null,
+    duration: find(['duration', 'durationSeconds']) || null,
+    formats: find(['formats', 'qualities', 'quality']) || [],
+    download_url: find(['downloadUrl', 'download_url']) || null,
+    raw: data,
+  }
+}
+
+function createBodyMiddleware() {
+  const parseJson = express.json({ limit: '1mb' })
+  return (req, res, next) => {
+    let preParsed
+    let hasPreParsed = false
+    try {
+      if (req.body !== undefined) {
+        preParsed = req.body
+        hasPreParsed = true
+      }
+    } catch {
+      return res.status(400).json({ error: 'Body JSON tidak valid' })
+    }
+
+    if (hasPreParsed) {
+      try {
+        Object.defineProperty(req, 'body', {
+          value: preParsed,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        })
+      } catch {}
+      return next()
+    }
+
+    return parseJson(req, res, next)
+  }
+}
+
+export async function createGateway() {
+  prepareBundledBinaries()
+
+  const isVercel = Boolean(process.env.VERCEL)
+  const galionHomeDir = path.resolve(
+    process.env.GALION_HOME_DIR ||
+      (isVercel
+        ? path.join(os.tmpdir(), 'all-tools')
+        : path.join(os.homedir(), 'Downloads', 'Galion')),
+  )
+  const downloadsDir = process.env.GALION_DOWNLOADS_DIR
+    ? path.resolve(process.env.GALION_DOWNLOADS_DIR)
+    : path.join(galionHomeDir, 'downloads')
+  await fs.ensureDir(downloadsDir)
+
+  const blobConfigured = Boolean(
+    process.env.BLOB_READ_WRITE_TOKEN ||
+      (process.env.BLOB_STORE_ID && process.env.VERCEL),
+  )
+  let blobAccess = process.env.BLOB_ACCESS === 'private' ? 'private' : 'public'
+
+  const platformManager = new PlatformManager({ downloadDir: galionHomeDir })
+  platformManager.registerPlatform('tiktok', new TikTokPlatform())
+  platformManager.registerPlatform('instagram', new InstagramPlatform())
+  platformManager.registerPlatform('youtube', new YoutubePlatform())
+
+  const app = express()
+  if (isVercel) app.set('trust proxy', 1)
+
+  const configuredOrigins = (process.env.CLIENT_ORIGIN || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+  const corsOrigin = configuredOrigins.length
+    ? configuredOrigins
+    : isVercel
+      ? true
+      : ['http://localhost:5173', 'http://127.0.0.1:5173']
+  app.use(cors({ origin: corsOrigin }))
+  app.use(createBodyMiddleware())
+
+  async function putBlobWithAccess(pathname, body, options) {
+    const attempts = blobAccess === 'private' ? ['private', 'public'] : ['public', 'private']
+    let lastError
+    for (const access of attempts) {
+      try {
+        const result = await putBlob(pathname, body, { ...options, access })
+        if (blobAccess !== access) {
+          blobAccess = access
+          console.log(`[storage] Vercel Blob memakai akses ${access}`)
+        }
+        return result
+      } catch (error) {
+        lastError = error
+        const message = String(error?.message || '')
+        if (!/access|public|private|store|forbidden|400|403/i.test(message)) throw error
+      }
+    }
+    throw lastError
+  }
+
+  async function fetchBlobWithAccess(pathname, headers) {
+    const attempts = blobAccess === 'private' ? ['private', 'public'] : ['public', 'private']
+    let lastError
+    for (const access of attempts) {
+      try {
+        const result = await getBlob(pathname, {
+          access,
+          ...(headers ? { headers } : {}),
+        })
+        if (result) {
+          if (blobAccess !== access) {
+            blobAccess = access
+            console.log(`[storage] Vercel Blob memakai akses ${access}`)
+          }
+          return result
+        }
+      } catch (error) {
+        lastError = error
+      }
+    }
+    if (lastError) throw lastError
+    return null
+  }
+
+  async function listAllBlobs(prefix) {
+    const results = []
+    let cursor
+    do {
+      const page = await listBlobs({ prefix, cursor, limit: 1000 })
+      results.push(...(page.blobs || []))
+      cursor = page.hasMore ? page.cursor : undefined
+    } while (cursor)
+    return results
+  }
+
+  async function uploadFileToBlob(relativePath, absolutePath, stat) {
+    const body = await fs.readFile(absolutePath)
+    await putBlobWithAccess(`downloads/${relativePath}`, body, {
+      addRandomSuffix: false,
+      allowOverwrite: true,
+      multipart: stat.size > MULTIPART_THRESHOLD,
+    })
+  }
+
+  function normalizeDownloadResult(result) {
+    if (!result || typeof result !== 'object') return result
+
+    const root = path.resolve(downloadsDir)
+    const outputDirAbs = result.outputDir ? path.resolve(result.outputDir) : null
+
+    const toRelative = (absolute, originalValue) => {
+      if (path.isAbsolute(absolute)) {
+        const fromRoot = path.relative(root, absolute)
+        if (fromRoot && !fromRoot.startsWith('..') && !path.isAbsolute(fromRoot)) {
+          return fromRoot.split(path.sep).join('/')
+        }
+        if (outputDirAbs) {
+          const fromOutput = path.relative(outputDirAbs, absolute)
+          if (fromOutput && !fromOutput.startsWith('..') && !path.isAbsolute(fromOutput)) {
+            return fromOutput.split(path.sep).join('/')
+          }
+        }
+        return path.basename(absolute)
+      }
+      return String(originalValue || absolute)
+        .replace(/^downloads[\\/]/, '')
+        .replaceAll('\\', '/')
+    }
+
+    const normalizedFiles = []
+    for (const entry of Array.isArray(result.files) ? result.files : []) {
+      if (typeof entry === 'string') {
+        const absolute = path.isAbsolute(entry)
+          ? path.resolve(entry)
+          : path.resolve(outputDirAbs || root, entry)
+        const relative = toRelative(absolute, entry)
+        if (!relative) continue
+        normalizedFiles.push({
+          path: relative,
+          type: inferMediaType(relative),
+          _absolutePath: absolute,
+        })
+        continue
+      }
+      if (!entry || typeof entry !== 'object') continue
+      const rawPath = entry.path || entry.filePath || entry.filename
+      if (!rawPath) continue
+      const absolute = path.isAbsolute(rawPath)
+        ? path.resolve(rawPath)
+        : path.resolve(outputDirAbs || root, rawPath)
+      const relative = toRelative(absolute, rawPath)
+      if (!relative) continue
+      normalizedFiles.push({
+        ...entry,
+        path: relative,
+        type: entry.type || inferMediaType(relative),
+        _absolutePath: absolute,
+      })
+    }
+
+    const normalizedOutputDir = outputDirAbs
+      ? toRelative(outputDirAbs, result.outputDir)
+      : null
+
+    return {
+      ...result,
+      ...(normalizedOutputDir ? { outputDir: normalizedOutputDir } : {}),
+      files: normalizedFiles,
+    }
+  }
+
+  function stripInternalPaths(result) {
+    if (!result || typeof result !== 'object') return result
+    return {
+      ...result,
+      files: (result.files || []).map((file) => {
+        if (!file || typeof file !== 'object') return file
+        const { _absolutePath, ...rest } = file
+        return rest
+      }),
+    }
+  }
+
+  async function persistResultToStorage(result) {
+    const normalized = normalizeDownloadResult(result)
+    if (!normalized || typeof normalized !== 'object') return normalized
+    if (!blobConfigured) return stripInternalPaths(normalized)
+
+    const runId = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
+    const uploadedFiles = []
+
+    for (const file of normalized.files || []) {
+      const absolutePath = file._absolutePath || path.resolve(downloadsDir, file.path)
+      let stat
+      try {
+        stat = await fs.stat(absolutePath)
+      } catch {
+        continue
+      }
+      if (!stat.isFile()) continue
+      if (stat.size > MAX_BLOB_FILE_SIZE) {
+        throw new Error('Ukuran file melebihi batas penyimpanan Vercel Blob (500 MB).')
+      }
+      await uploadFileToBlob(`${runId}/${file.path}`, absolutePath, stat)
+      const { _absolutePath, ...rest } = file
+      uploadedFiles.push({ ...rest, path: `${runId}/${file.path}` })
+      await fs.remove(absolutePath).catch(() => {})
+    }
+
+    const base = stripInternalPaths(normalized)
+    if (!uploadedFiles.length) {
+      return { ...base, files: [] }
+    }
+    return {
+      ...base,
+      ...(base.outputDir ? { outputDir: `${runId}/${base.outputDir}` } : {}),
+      files: uploadedFiles,
+    }
+  }
+
+  async function handleFiles(req, res, next) {
+    try {
+      const splat = req.params.splat
+      const raw = Array.isArray(splat) ? splat.join('/') : String(splat || '')
+      const relativePath = sanitizeRelativePath(raw)
+      if (!relativePath) return res.status(400).json({ error: 'Path tidak valid' })
+
+      const target = path.resolve(downloadsDir, relativePath)
+      if (!isInsideRoot(downloadsDir, target)) {
+        return res.status(403).json({ error: 'Akses ditolak' })
+      }
+
+      const stat = await fs.stat(target).catch(() => null)
+      if (stat?.isFile()) {
+        return res.sendFile(target)
+      }
+      if (!blobConfigured) {
+        return res.status(404).json({ error: 'File tidak ditemukan' })
+      }
+
+      const blobPathname = `downloads/${relativePath}`
+      if (req.method === 'HEAD') {
+        try {
+          const info = await headBlob(blobPathname)
+          res.setHeader('Content-Type', info.contentType || 'application/octet-stream')
+          res.setHeader('Content-Length', String(info.size))
+          res.setHeader('Accept-Ranges', 'bytes')
+          return res.status(200).end()
+        } catch {
+          return res.status(404).end()
+        }
+      }
+
+      const range = req.headers.range
+      const result = await fetchBlobWithAccess(
+        blobPathname,
+        range ? { Range: range } : undefined,
+      )
+      if (!result || !result.blob) {
+        return res.status(404).json({ error: 'File tidak ditemukan' })
+      }
+
+      const headers = result.headers
+      const contentRange = headers.get('content-range')
+      res.status(contentRange ? 206 : 200)
+      res.setHeader(
+        'Content-Type',
+        headers.get('content-type') || result.blob.contentType || 'application/octet-stream',
+      )
+      const contentLength = headers.get('content-length')
+      if (contentLength) res.setHeader('Content-Length', contentLength)
+      if (contentRange) res.setHeader('Content-Range', contentRange)
+      res.setHeader('Accept-Ranges', headers.get('accept-ranges') || 'bytes')
+      const etag = headers.get('etag')
+      if (etag) res.setHeader('ETag', etag)
+      const lastModified = headers.get('last-modified')
+      if (lastModified) res.setHeader('Last-Modified', lastModified)
+      if (!result.stream) return res.end()
+
+      const stream = Readable.fromWeb(result.stream)
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(502).json({ error: 'Gagal membaca file' })
+        else res.destroy()
+      })
+      req.on('close', () => stream.destroy())
+      stream.pipe(res)
+    } catch (error) {
+      next(error)
+    }
+  }
+
+  app.get('/api/files/*splat', handleFiles)
+
+  app.use(
+    '/api',
+    rateLimit({
+      windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000),
+      limit: Number(process.env.RATE_LIMIT_MAX || 100),
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+    }),
+  )
+
+  app.get('/api/status', (_req, res) => {
+    res.json({
+      status: 'online',
+      version: '2.0.0',
+      platforms: platformManager.getRegisteredPlatforms(),
+      storage: blobConfigured ? 'vercel-blob' : 'local',
+      downloads: { total: 0, successful: 0, failed: 0 },
+      configuredKeys: [],
+    })
+  })
+
+  app.get('/api/platforms', (_req, res) => {
+    res.json(platformManager.getRegisteredPlatforms())
+  })
+
+  app.post('/api/parse', async (req, res, next) => {
+    try {
+      const url = req.body?.url || req.query.url
+      if (!isValidHttpUrl(url)) return res.status(400).json({ error: 'URL tidak valid' })
+      res.json(await platformManager.parseUrl(url))
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  async function handleAnalyze(req, res, next) {
+    try {
+      const url = req.query.url || req.body?.url
+      if (!isValidHttpUrl(url)) return res.status(400).json({ error: 'URL tidak valid' })
+      const data = await platformManager.parseUrl(url)
+      res.json(normalizeAnalyze(data))
+    } catch (error) {
+      next(error)
+    }
+  }
+
+  app.post('/api/analyze', handleAnalyze)
+  app.post('/api/info', handleAnalyze)
+  app.get('/api/analyze', handleAnalyze)
+
+  async function handleDownload(req, res) {
+    const url = req.query.url || req.body?.url
+    if (!isValidHttpUrl(url)) {
+      return res.status(400).json({ error: 'URL tidak valid' })
+    }
+
+    const platformId = platformManager.detectPlatform(url)
+    if (!platformManager.platforms.has(platformId)) {
+      return res.status(400).json({
+        error: 'URL tidak didukung. Gunakan link TikTok, YouTube, atau Instagram.',
+      })
+    }
+
+    const events = []
+    const pushProgress = (event) => {
+      events.push({ type: 'progress', ...event })
+    }
+
+    pushProgress({ status: 'Detecting platform...', progress: 5 })
+
+    try {
+      const parsed = await platformManager.parseUrl(url)
+      pushProgress({
+        status: `Detected: ${parsed.platformId} - ${parsed.contentType}`,
+        progress: 10,
+        platform: parsed.platformId,
+        contentType: parsed.contentType,
+      })
+      pushProgress({ status: 'Fetching content...', progress: 20 })
+
+      const clientOptions =
+        req.body?.options && typeof req.body.options === 'object' ? req.body.options : {}
+      const result = await platformManager.download(url, {
+        ...clientOptions,
+        downloadDir: galionHomeDir,
+        onProgress: (progress = {}) => {
+          pushProgress({
+            ...progress,
+            status: progress.status || 'Downloading...',
+            progress: 20 + (Number(progress.progress) || 0) * 0.6,
+          })
+        },
+      })
+
+      if (!result || result.success === false) {
+        const message = result?.error || 'Gagal memproses download'
+        events.push({ type: 'error', message })
+        return res.status(502).json({ error: message, events })
+      }
+
+      const persisted = await persistResultToStorage(result)
+      pushProgress({ status: 'Complete!', progress: 100 })
+      events.push({ type: 'complete', result: persisted })
+      res.json({ status: 'complete', events, result: persisted })
+    } catch (error) {
+      const message = error.message || 'Gagal memproses download'
+      events.push({ type: 'error', message })
+      res.status(error.status || 502).json({ error: message, events })
+    }
+  }
+
+  app.post('/api/download', handleDownload)
+  app.get('/api/download', handleDownload)
+
+  app.post('/api/youtube/formats', async (req, res) => {
+    const url = req.body?.url
+    if (!isYouTubeUrl(url)) return res.status(400).json({ error: 'URL YouTube tidak valid' })
+    if (!isSingleYouTubeVideoUrl(url)) {
+      return res.status(400).json({
+        error: 'Gunakan URL satu video YouTube, bukan playlist atau channel.',
+      })
+    }
+
+    const result = await runYtDlp(
+      resolveYtDlpPath(),
+      ['--dump-json', '--no-warnings', '--no-playlist', '--', url],
+      { timeoutMs: 90 * 1000 },
+    )
+    if (result.code !== 0) {
+      return res.status(502).json({
+        error: formatYtDlpError(result, 'Gagal membaca format YouTube'),
+      })
+    }
+
+    let info
+    try {
+      info = JSON.parse(result.stdout)
+    } catch {
+      return res.status(502).json({ error: 'Respons format YouTube tidak valid' })
+    }
+
+    const videoByHeight = new Map()
+    for (const format of info.formats || []) {
+      if (!format.height || format.vcodec === 'none') continue
+      const ext = format.ext === 'mp4' ? 'mp4' : format.ext
+      if (!['mp4', 'webm'].includes(ext)) continue
+      const height = Number(format.height)
+      const score = scoreVideoFormat(format)
+      const current = videoByHeight.get(height)
+      if (!current || score > current.score) {
+        videoByHeight.set(height, {
+          score,
+          formatId: format.format_id,
+          height,
+          ext,
+          size: format.filesize || format.filesize_approx || null,
+          hasAudio: Boolean(format.acodec && format.acodec !== 'none'),
+          vcodec: format.vcodec?.startsWith('avc1') ? 'avc1' : format.vcodec || null,
+        })
+      }
+    }
+
+    const audioByAbr = new Map()
+    for (const format of info.formats || []) {
+      if (format.vcodec !== 'none' || format.acodec === 'none' || !format.abr) continue
+      if (String(format.format_id).includes('-drc')) continue
+      const abr = Math.round(Number(format.abr))
+      const current = audioByAbr.get(abr)
+      if (!current || (format.ext === 'm4a' && current.ext !== 'm4a')) {
+        audioByAbr.set(abr, {
+          formatId: format.format_id,
+          abr,
+          ext: format.ext || 'm4a',
+          size: format.filesize || format.filesize_approx || null,
+        })
+      }
+    }
+
+    res.json({
+      title: info.title,
+      thumbnail: info.thumbnail,
+      duration: info.duration,
+      author: {
+        nickname: info.uploader || info.channel || '',
+        unique_id: String(info.uploader_id || info.channel || info.uploader || '').replace(/^@/, ''),
+        avatar: null,
+      },
+      video: [...videoByHeight.values()]
+        .map((format) => {
+          const copy = { ...format }
+          delete copy.score
+          return copy
+        })
+        .sort((a, b) => b.height - a.height),
+      audio: [...audioByAbr.values()].sort((a, b) => b.abr - a.abr),
+    })
+  })
+
+  app.post('/api/youtube/download', async (req, res) => {
+    const url = req.body?.url
+    const formatId = String(req.body?.formatId || '').trim()
+    const kind = req.body?.kind === 'audio' ? 'audio' : 'video'
+    const container = kind === 'audio' ? (req.body?.container === 'mp3' ? 'mp3' : 'm4a') : 'mp4'
+    const hasAudio = Boolean(req.body?.hasAudio)
+    if (
+      !isSingleYouTubeVideoUrl(url) ||
+      !formatId ||
+      formatId.length > 64 ||
+      !/^[A-Za-z0-9_][A-Za-z0-9_+.,-]*$/.test(formatId)
+    ) {
+      return res.status(400).json({ error: 'Permintaan download tidak valid' })
+    }
+
+    try {
+      const outputDir = path.join(downloadsDir, 'youtube')
+      await fs.ensureDir(outputDir)
+      const marker = YTDLP_FILE_MARKER
+      const args = [
+        '--no-warnings',
+        '--no-playlist',
+        '--newline',
+        '-o',
+        path.join(outputDir, '%(title)s [%(id)s].%(ext)s'),
+        '--print',
+        `after_move:${marker}%(filepath)s`,
+      ]
+
+      if (kind === 'audio') {
+        args.push('-f', formatId, '-x', '--audio-format', container)
+        if (container === 'mp3') args.push('--audio-quality', '0')
+      } else {
+        const selector = formatId.includes('+')
+          ? formatId
+          : hasAudio
+            ? formatId
+            : `${formatId}+bestaudio/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best`
+        args.push('-f', selector, '--merge-output-format', container)
+      }
+      args.push('--', url)
+
+      const run = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs: 10 * 60 * 1000 })
+      if (run.code !== 0) {
+        return res.status(502).json({
+          error: formatYtDlpError(run, 'Gagal mengunduh YouTube'),
+        })
+      }
+
+      const root = path.resolve(outputDir)
+      const resolveInsideRoot = (value) => {
+        if (!value) return null
+        const absolute = path.resolve(value)
+        if (absolute !== root && !absolute.startsWith(root + path.sep)) return null
+        return absolute
+      }
+
+      let finalPath = null
+      for (const reported of [...(run.files || [])].reverse()) {
+        const candidate = resolveInsideRoot(reported)
+        if (candidate && (await fs.pathExists(candidate))) {
+          finalPath = candidate
+          break
+        }
+      }
+
+      if (!finalPath) {
+        const videoId = getYouTubeVideoId(url)
+        const names = await fs.readdir(outputDir)
+        const candidates = []
+        for (const name of names) {
+          if (name.endsWith('.part') || name.endsWith('.ytdl')) continue
+          const filePath = path.join(outputDir, name)
+          const fileStat = await fs.stat(filePath).catch(() => null)
+          if (!fileStat?.isFile()) continue
+          if (videoId && !name.includes(`[${videoId}]`)) continue
+          candidates.push({ filePath, time: fileStat.mtimeMs })
+        }
+        candidates.sort((a, b) => b.time - a.time)
+        finalPath = candidates[0]?.filePath || null
+      }
+
+      if (!finalPath || !(await fs.pathExists(finalPath))) {
+        return res.status(502).json({ error: 'File hasil download tidak ditemukan' })
+      }
+
+      const finalExt = path.extname(finalPath).toLowerCase()
+      if (kind === 'video' && ['.mp3', '.m4a', '.aac', '.wav', '.ogg', '.opus', '.flac'].includes(finalExt)) {
+        return res.status(502).json({
+          error: 'Format video yang dipilih tidak tersedia. Coba format lain.',
+        })
+      }
+      if (kind === 'audio' && ['.mp4', '.webm', '.mkv', '.mov'].includes(finalExt)) {
+        return res.status(502).json({
+          error: 'Format audio yang dipilih tidak tersedia. Coba format lain.',
+        })
+      }
+
+      const relativePath = path.relative(downloadsDir, finalPath).split(path.sep).join('/')
+      const name = path.basename(finalPath)
+
+      if (blobConfigured) {
+        const fileStat = await fs.stat(finalPath)
+        if (fileStat.size > MAX_BLOB_FILE_SIZE) {
+          return res.status(502).json({
+            error: 'Ukuran file melebihi batas penyimpanan Vercel Blob (500 MB).',
+          })
+        }
+        const runId = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
+        await uploadFileToBlob(`${runId}/${relativePath}`, finalPath, fileStat)
+        await fs.remove(finalPath).catch(() => {})
+        return res.json({ path: `${runId}/${relativePath}`, name })
+      }
+
+      res.json({ path: relativePath, name })
+    } catch (error) {
+      res.status(error.status || 502).json({
+        error: error.message || 'Gagal mengunduh YouTube',
+      })
+    }
+  })
+
+  app.get('/api/zip', async (req, res, next) => {
+    try {
+      const relativePath = sanitizeRelativePath(req.query.path)
+      if (!relativePath) return res.status(400).json({ error: 'Path tidak valid' })
+
+      const root = path.resolve(downloadsDir)
+      const target = path.resolve(root, relativePath)
+      if (target !== root && !target.startsWith(root + path.sep)) {
+        return res.status(403).json({ error: 'Akses ditolak' })
+      }
+
+      const stat = await fs.stat(target).catch(() => null)
+      if (stat?.isDirectory()) {
+        const zipName = `${path.basename(target)}.zip`
+        setZipHeaders(res, zipName)
+        const archive = archiver('zip', { zlib: { level: 9 } })
+        archive.on('error', (error) => {
+          console.error('Archive error:', error)
+          if (!res.headersSent) res.status(500).json({ error: 'Gagal membuat ZIP' })
+          else res.destroy()
+        })
+        archive.pipe(res)
+        archive.directory(target, false)
+        archive.finalize()
+        return
+      }
+
+      if (!blobConfigured) {
+        return res.status(404).json({ error: 'Folder tidak ditemukan' })
+      }
+
+      const prefix = `downloads/${relativePath}/`
+      const blobs = await listAllBlobs(prefix)
+      if (!blobs.length) {
+        return res.status(404).json({ error: 'Folder tidak ditemukan' })
+      }
+
+      const zipName = `${path.posix.basename(relativePath)}.zip`
+      setZipHeaders(res, zipName)
+      const archive = archiver('zip', { zlib: { level: 9 } })
+      let failed = false
+      archive.on('error', (error) => {
+        console.error('Archive error:', error)
+        failed = true
+        if (!res.headersSent) res.status(500).json({ error: 'Gagal membuat ZIP' })
+        else res.destroy()
+      })
+      archive.pipe(res)
+
+      try {
+        for (const blob of blobs) {
+          if (failed) break
+          const entryName = blob.pathname.slice(prefix.length)
+          if (!entryName) continue
+          const result = await fetchBlobWithAccess(blob.pathname)
+          if (!result?.stream) continue
+          archive.append(Readable.fromWeb(result.stream), { name: entryName })
+        }
+        if (!failed) await archive.finalize()
+      } catch (error) {
+        console.error('Archive error:', error)
+        if (!res.headersSent) res.status(500).json({ error: 'Gagal membuat ZIP' })
+        else res.destroy()
+      }
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint tidak ditemukan' })
+  })
+
+  app.use((error, _req, res, _next) => {
+    const status = error.status || error.statusCode || 500
+    if (res.headersSent) {
+      res.destroy()
+      return
+    }
+    res.status(status).json({ error: error.message || 'Internal server error' })
+  })
+
+  return app
+}
+
+export default createGateway

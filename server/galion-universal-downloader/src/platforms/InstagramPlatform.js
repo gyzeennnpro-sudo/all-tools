@@ -8,6 +8,17 @@ import fs from 'fs-extra';
 import path from 'path';
 import https from 'https';
 import http from 'http';
+import { spawn } from 'child_process';
+import {
+  YTDLP_FILE_MARKER,
+  buildMetadataFromInfo,
+  findSidecarFile,
+  formatYtDlpError,
+  getMediaType,
+  resolveFfmpegPath,
+  resolveYtDlpPath,
+  runYtDlp,
+} from '../core/YtDlpHelper.js';
 
 // Instagram URL patterns
 const INSTAGRAM_PATTERNS = {
@@ -32,13 +43,53 @@ const API_ENDPOINTS = {
   datalama: 'https://instagram-data1.p.rapidapi.com'
 };
 
+function runFfmpeg(args, timeoutMs = 120000) {
+  return new Promise((resolve) => {
+    let stderr = '';
+    let settled = false;
+    let timer = null;
+    let child;
+
+    try {
+      child = spawn(resolveFfmpegPath(), args, { windowsHide: true });
+    } catch (error) {
+      resolve({ code: -1, stderr: error.message });
+      return;
+    }
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+
+    child.stderr?.on('data', (chunk) => { stderr += chunk.toString(); });
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        finish({ code: -1, stderr: 'Waktu konversi MP3 habis' });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+
+    child.on('error', (error) => finish({ code: -1, stderr: error.message }));
+    child.on('close', (code) => finish({ code, stderr }));
+  });
+}
+
 export class InstagramPlatform {
-  constructor() {
+  constructor(options = {}) {
     this.name = 'Instagram';
     this.id = 'instagram';
     this.icon = '📸';
+    this.description = 'Posts, Reels, IGTV';
+    this.supportedTypes = ['post', 'reel', 'reels', 'igtv'];
+    this.requiresAuth = false;
     this.apiKey = null;
     this.sessionId = null;
+    this.ytdlpPath = resolveYtDlpPath(options.ytdlpPath);
   }
 
   /**
@@ -125,25 +176,437 @@ export class InstagramPlatform {
 
       return result;
     } catch (error) {
-      // Try fallback methods
-      return this.downloadWithFallback(url, parsed, options);
+      // Fallback: record failure info and report the error clearly
+      return this.downloadWithFallback(url, parsed, { ...options, error: error.message });
     }
   }
 
   /**
-   * Download media (post, reel, igtv)
+   * Download media (post, reel, igtv) using yt-dlp
    */
   async downloadMedia(url, parsed, options = {}) {
-    const { onProgress = () => {}, destDir = './downloads/instagram' } = options;
+    const { onProgress = () => {} } = options;
 
-    onProgress({ status: 'Fetching media info...', progress: 20 });
+    onProgress({ status: 'Mengambil media Instagram...', progress: 20 });
 
-    // Try multiple API endpoints
+    try {
+      return await this.downloadWithYtDlp(url, parsed, options);
+    } catch (ytdlpError) {
+      if (ytdlpError.skipFallback) throw ytdlpError;
+      // Legacy public API fallback when yt-dlp fails
+      try {
+        return await this.downloadViaPublicApis(url, parsed, options);
+      } catch {
+        throw ytdlpError;
+      }
+    }
+  }
+
+  /**
+   * Download media using yt-dlp metadata + direct media download
+   */
+  async downloadWithYtDlp(url, parsed, options = {}) {
+    const { onProgress = () => {}, downloadDir } = options;
+    const destDir = path.join(downloadDir || process.cwd(), 'downloads', 'instagram');
+    const shortcode = parsed.shortcode || 'media';
+    const contentType = parsed.contentType || 'media';
+    const outputDir = path.join(destDir, contentType, shortcode);
+    await fs.ensureDir(outputDir);
+
+    onProgress({ status: 'Mengambil info media Instagram...', progress: 20 });
+
+    const metaRun = await runYtDlp(this.ytdlpPath, [
+      '--no-warnings',
+      '--ignore-no-formats-error',
+      '--dump-single-json',
+      '--skip-download',
+      '--no-playlist',
+      '--',
+      url,
+    ], { timeoutMs: 2 * 60 * 1000 });
+
+    if (metaRun.code !== 0 || !metaRun.stdout?.trim()) {
+      throw new Error(formatYtDlpError(metaRun, 'Gagal mengambil media Instagram'));
+    }
+
+    let info;
+    try {
+      info = JSON.parse(metaRun.stdout.trim());
+    } catch {
+      throw new Error('Respons media Instagram tidak valid.');
+    }
+
+    const isPlaylist = info._type === 'playlist';
+    const entries = isPlaylist ? (info.entries || []).filter(Boolean) : [info];
+    if (entries.length === 0) {
+      throw new Error('Tidak ada media pada postingan Instagram ini.');
+    }
+
+    const hasVideo = (entry) => (entry.formats || []).some(
+      (format) => format && format.url && format.vcodec !== 'none',
+    );
+
+    await fs.emptyDir(outputDir);
+    onProgress({ status: 'Mengunduh media Instagram...', progress: 35 });
+
+    if (!isPlaylist && hasVideo(info)) {
+      return await this.downloadSingleVideo(url, parsed, info, outputDir, onProgress);
+    }
+
+    return await this.downloadEntriesDirectly(url, parsed, info, entries, outputDir, onProgress);
+  }
+
+  async downloadSingleVideo(url, parsed, info, outputDir, onProgress) {
+    const shortcode = parsed.shortcode || 'media';
+    const contentType = parsed.contentType || 'media';
+    const args = [
+      '--no-warnings',
+      '--no-playlist',
+      '--newline',
+      '--progress',
+      '-o', path.join(outputDir, `${shortcode}_%(autonumber)s.%(ext)s`),
+      '--write-info-json',
+      '--write-thumbnail',
+      '--no-mtime',
+      '--print', `after_move:${YTDLP_FILE_MARKER}%(filepath)s`,
+      '--retries', '5',
+      '--fragment-retries', '5',
+      '--socket-timeout', '30',
+      '--',
+      url,
+    ];
+
+    const run = await runYtDlp(this.ytdlpPath, args, {
+      onProgress: (progress) => {
+        onProgress({
+          status: progress.status || 'Mengunduh media...',
+          progress: 35 + (progress.progress || 0) * 50,
+          speed: progress.speed,
+          eta: progress.eta,
+        });
+      },
+    });
+
+    if (run.code !== 0) {
+      throw new Error(formatYtDlpError(run, 'Gagal mengunduh media Instagram'));
+    }
+
+    const mediaPaths = [];
+    const seen = new Set();
+    const addMedia = (filePath) => {
+      const absolute = path.resolve(filePath);
+      if (seen.has(absolute)) return;
+      if (!['video', 'audio'].includes(getMediaType(absolute))) return;
+      seen.add(absolute);
+      mediaPaths.push(absolute);
+    };
+
+    for (const reportedPath of run.files) {
+      let absolute = path.resolve(reportedPath);
+      if (!(await fs.pathExists(absolute))) {
+        const fallbackPath = path.join(outputDir, path.basename(reportedPath));
+        if (await fs.pathExists(fallbackPath)) absolute = fallbackPath;
+      }
+      if (await fs.pathExists(absolute)) addMedia(absolute);
+    }
+
+    if (mediaPaths.length === 0) {
+      const names = await fs.readdir(outputDir);
+      for (const name of names) {
+        if (/\.(mp4|mov|webm|mkv)$/i.test(name) || /\.(mp3|m4a)$/i.test(name)) {
+          addMedia(path.join(outputDir, name));
+        }
+      }
+    }
+
+    if (mediaPaths.length === 0) {
+      throw new Error('Tidak ada media yang berhasil diunduh dari Instagram.');
+    }
+
+    const videoPath = mediaPaths.find((mediaPath) => getMediaType(mediaPath) === 'video') || mediaPaths[0];
+    const stat = await fs.stat(videoPath);
+    const files = [{
+      path: videoPath,
+      type: getMediaType(videoPath) === 'video' ? 'video' : 'audio',
+      size: stat.size,
+    }];
+
+    if (getMediaType(videoPath) === 'video') {
+      const mp3Path = path.join(outputDir, `${shortcode}_audio.mp3`);
+      if (await this.extractMp3(videoPath, mp3Path)) {
+        const mp3Stat = await fs.stat(mp3Path);
+        files.push({ path: mp3Path, type: 'audio', size: mp3Stat.size });
+      }
+    }
+
+    const thumbnailPath = await findSidecarFile(videoPath);
+    if (thumbnailPath) {
+      const thumbStat = await fs.stat(thumbnailPath);
+      files.push({ path: thumbnailPath, type: 'thumbnail', size: thumbStat.size });
+    }
+
+    const metadata = this.buildInstagramMetadata(info, { url, shortcode, contentType });
+    if (!metadata.thumbnail) {
+      metadata.thumbnail = info.thumbnail || info.thumbnails?.[0]?.url || null;
+    }
+    const metadataPath = path.join(outputDir, 'metadata.json');
+    await fs.writeJson(metadataPath, {
+      url,
+      ...parsed,
+      ...metadata,
+      downloadedAt: new Date().toISOString(),
+    }, { spaces: 2 });
+
+    onProgress({ status: 'Selesai', progress: 100 });
+
+    return {
+      success: true,
+      platform: this.name,
+      contentType,
+      shortcode,
+      videoId: info.id || shortcode,
+      outputDir,
+      files,
+      metadata,
+      metadataPath,
+    };
+  }
+
+  async downloadEntriesDirectly(url, parsed, info, entries, outputDir, onProgress) {
+    const shortcode = parsed.shortcode || 'media';
+    const contentType = parsed.contentType || 'media';
+    const mediaFiles = [];
+    const audioFiles = [];
+    const failures = [];
+
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index];
+      const number = String(index + 1).padStart(2, '0');
+      const targetBase = path.join(outputDir, `${shortcode}_${number}`);
+      const format = this.pickCarouselVideoFormat(entry);
+
+      try {
+        if (format?.url) {
+          const saved = await this.downloadRemoteFile(format.url, targetBase, {
+            fallbackExt: '.mp4',
+            headers: entry.http_headers || {},
+          });
+          const stat = await fs.stat(saved.path);
+          mediaFiles.push({ path: saved.path, type: 'video', size: stat.size });
+
+          const mp3Path = path.join(outputDir, `${shortcode}_${number}.mp3`);
+          if (await this.extractMp3(saved.path, mp3Path)) {
+            const mp3Stat = await fs.stat(mp3Path);
+            audioFiles.push({ path: mp3Path, type: 'audio', size: mp3Stat.size });
+          }
+        } else {
+          const imageUrl = entry.thumbnail
+            || entry.thumbnails?.[0]?.url
+            || entry.thumbnails?.[entry.thumbnails.length - 1]?.url;
+          if (!imageUrl) {
+            throw new Error('URL gambar tidak ditemukan');
+          }
+          const saved = await this.downloadRemoteFile(imageUrl, targetBase, {
+            fallbackExt: '.jpg',
+          });
+          const stat = await fs.stat(saved.path);
+          mediaFiles.push({ path: saved.path, type: 'image', size: stat.size });
+        }
+      } catch (error) {
+        failures.push(error);
+      }
+
+      onProgress({
+        status: `Mengunduh ${index + 1}/${entries.length}`,
+        progress: 35 + ((index + 1) / entries.length) * 55,
+      });
+    }
+
+    if (mediaFiles.length === 0) {
+      const error = new Error('Gagal mengunduh media Instagram. Coba lagi beberapa saat lagi.');
+      error.skipFallback = true;
+      throw error;
+    }
+
+    const files = [...mediaFiles, ...audioFiles];
+    const metadata = this.buildInstagramMetadata(info, { url, shortcode, contentType });
+    if (!metadata.thumbnail) {
+      metadata.thumbnail = entries.find((entry) => entry.thumbnail)?.thumbnail
+        || entries.find((entry) => entry.thumbnails?.length)?.thumbnails?.[0]?.url
+        || null;
+    }
+    const metadataPath = path.join(outputDir, 'metadata.json');
+    await fs.writeJson(metadataPath, {
+      url,
+      ...parsed,
+      ...metadata,
+      downloadedAt: new Date().toISOString(),
+    }, { spaces: 2 });
+
+    onProgress({ status: 'Selesai', progress: 100 });
+
+    return {
+      success: true,
+      platform: this.name,
+      contentType,
+      shortcode,
+      videoId: info.id || shortcode,
+      outputDir,
+      files,
+      metadata,
+      metadataPath,
+      ...(failures.length ? { partial: true } : {}),
+    };
+  }
+
+  pickCarouselVideoFormat(entry) {
+    const formats = (entry?.formats || []).filter((format) => format && format.url);
+    if (formats.length === 0) return null;
+
+    const progressive = formats.filter((format) =>
+      format.ext !== 'm4a'
+      && format.vcodec !== 'none'
+      && !String(format.format_id || '').startsWith('dash-'));
+    const candidates = progressive.length > 0
+      ? progressive
+      : formats.filter((format) => format.ext !== 'm4a' && format.vcodec && format.vcodec !== 'none');
+
+    if (candidates.length === 0) return null;
+
+    return candidates.slice().sort((a, b) => {
+      const sizeA = Number(a.filesize || a.filesize_approx || 0);
+      const sizeB = Number(b.filesize || b.filesize_approx || 0);
+      if (sizeB !== sizeA) return sizeB - sizeA;
+      return (Number(b.height) || 0) - (Number(a.height) || 0);
+    })[0];
+  }
+
+  buildInstagramMetadata(info, { url, shortcode, contentType }) {
+    const metadata = info
+      ? buildMetadataFromInfo(info, { url })
+      : {
+          title: `Instagram ${contentType} ${shortcode}`,
+          url,
+          downloadedAt: new Date().toISOString(),
+        };
+
+    if (info) {
+      metadata.id = info.id || shortcode;
+      metadata.shortcode = shortcode;
+      metadata.caption = info.description || '';
+    }
+    if (!metadata.title) {
+      metadata.title = `Instagram ${contentType} ${shortcode}`.trim();
+    }
+    return metadata;
+  }
+
+  async extractMp3(videoPath, mp3Path) {
+    try {
+      await fs.remove(mp3Path);
+      const result = await runFfmpeg([
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-y',
+        '-i', videoPath,
+        '-vn',
+        '-acodec', 'libmp3lame',
+        '-q:a', '2',
+        mp3Path,
+      ]);
+      if (result.code !== 0) {
+        await fs.remove(mp3Path);
+        return false;
+      }
+      const stat = await fs.stat(mp3Path);
+      return stat.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  downloadRemoteFile(url, targetBasePath, options = {}, redirects = 0) {
+    const { fallbackExt = '.bin', headers = {} } = options;
+    return new Promise((resolve, reject) => {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(url);
+      } catch {
+        reject(new Error('URL media Instagram tidak valid'));
+        return;
+      }
+
+      const client = parsedUrl.protocol === 'https:' ? https : http;
+      const request = client.get(url, {
+        timeout: 60000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept': '*/*',
+          'Referer': 'https://www.instagram.com/',
+          ...headers,
+        },
+      }, (response) => {
+        if ([301, 302, 303, 307, 308].includes(response.statusCode)
+          && response.headers.location && redirects < 5) {
+          response.resume();
+          const nextUrl = new URL(response.headers.location, url).href;
+          this.downloadRemoteFile(nextUrl, targetBasePath, options, redirects + 1)
+            .then(resolve)
+            .catch(reject);
+          return;
+        }
+
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          response.resume();
+          reject(new Error(`HTTP ${response.statusCode}`));
+          return;
+        }
+
+        const contentType = String(response.headers['content-type'] || '').toLowerCase();
+        let ext = '';
+        if (contentType.includes('image/jpeg') || contentType.includes('image/jpg')) ext = '.jpg';
+        else if (contentType.includes('image/png')) ext = '.png';
+        else if (contentType.includes('image/webp')) ext = '.webp';
+        else if (contentType.includes('video/mp4')) ext = '.mp4';
+        else if (contentType.includes('audio/mpeg')) ext = '.mp3';
+        if (!ext) ext = fallbackExt;
+
+        const destPath = `${targetBasePath}${ext}`;
+        const file = fs.createWriteStream(destPath);
+        response.pipe(file);
+        file.on('finish', () => {
+          file.close(async () => {
+            try {
+              const stat = await fs.stat(destPath);
+              resolve({ path: destPath, size: stat.size, contentType });
+            } catch (error) {
+              reject(error);
+            }
+          });
+        });
+        file.on('error', (error) => {
+          fs.remove(destPath).catch(() => {});
+          reject(error);
+        });
+      });
+
+      request.on('timeout', () => request.destroy(new Error('Request timeout')));
+      request.on('error', (error) => reject(error));
+    });
+  }
+
+  /**
+   * Public API fallback (only used if yt-dlp fails)
+   */
+  async downloadViaPublicApis(url, parsed, options = {}) {
+    const { onProgress = () => {}, downloadDir } = options;
+    const destDir = path.join(downloadDir || process.cwd(), 'downloads', 'instagram');
+
     const apis = [
       () => this.fetchFromIgram(url),
       () => this.fetchFromSnapinsta(url),
       () => this.fetchFromSaveig(url),
-      () => this.fetchFromFastdl(url)
+      () => this.fetchFromFastdl(url),
     ];
 
     let mediaInfo = null;
@@ -152,67 +615,64 @@ export class InstagramPlatform {
     for (const apiFn of apis) {
       try {
         mediaInfo = await apiFn();
-        if (mediaInfo && mediaInfo.media && mediaInfo.media.length > 0) {
-          break;
-        }
+        if (mediaInfo && mediaInfo.media && mediaInfo.media.length > 0) break;
       } catch (error) {
         lastError = error;
-        continue;
       }
     }
 
     if (!mediaInfo || !mediaInfo.media || mediaInfo.media.length === 0) {
-      // Try scraping as last resort
-      mediaInfo = await this.scrapeInstagramPage(url);
+      throw new Error(lastError?.message || 'Gagal mengambil media Instagram.');
     }
 
-    if (!mediaInfo || !mediaInfo.media || mediaInfo.media.length === 0) {
-      throw new Error(lastError?.message || 'Could not fetch media. Try providing session ID.');
-    }
-
-    onProgress({ status: `Found ${mediaInfo.media.length} media items`, progress: 50 });
-
-    // Create output directory
-    const outputDir = path.join(destDir, parsed.contentType, parsed.shortcode);
+    const outputDir = path.join(destDir, parsed.contentType || 'media', parsed.shortcode || 'unknown');
     await fs.ensureDir(outputDir);
+    onProgress({ status: `Menemukan ${mediaInfo.media.length} media`, progress: 50 });
 
-    // Save metadata
-    const metadataPath = path.join(outputDir, 'metadata.json');
-    await fs.writeJson(metadataPath, {
-      url,
-      ...parsed,
-      ...mediaInfo,
-      downloadedAt: new Date().toISOString()
-    }, { spaces: 2 });
-
-    onProgress({ status: 'Downloading media files...', progress: 60 });
-
-    // Download files
     const files = [];
     for (let i = 0; i < mediaInfo.media.length; i++) {
       const item = mediaInfo.media[i];
       const ext = item.type === 'video' ? '.mp4' : '.jpg';
-      const filename = `${parsed.shortcode}_${i + 1}${ext}`;
+      const filename = `${parsed.shortcode || 'instagram'}_${i + 1}${ext}`;
       const filePath = path.join(outputDir, filename);
 
       try {
         await this.downloadFile(item.url, filePath);
+        const stat = await fs.stat(filePath);
         files.push({
           path: filePath,
-          type: item.type,
-          url: item.url
+          type: item.type === 'video' ? 'video' : 'image',
+          size: stat.size,
         });
       } catch (error) {
         console.error(`Failed to download ${filename}: ${error.message}`);
       }
 
-      onProgress({ 
-        status: `Downloaded ${i + 1}/${mediaInfo.media.length}`, 
-        progress: 60 + ((i + 1) / mediaInfo.media.length * 35) 
+      onProgress({
+        status: `Mengunduh ${i + 1}/${mediaInfo.media.length}`,
+        progress: 60 + ((i + 1) / mediaInfo.media.length * 35),
       });
     }
 
-    onProgress({ status: 'Complete!', progress: 100 });
+    if (files.length === 0) {
+      throw new Error('Gagal menyimpan file media Instagram.');
+    }
+
+    const metadata = {
+      title: `Instagram ${parsed.contentType} ${parsed.shortcode || ''}`.trim(),
+      url,
+      ...(mediaInfo.metadata || {}),
+      downloadedAt: new Date().toISOString(),
+    };
+    const metadataPath = path.join(outputDir, 'metadata.json');
+    await fs.writeJson(metadataPath, {
+      url,
+      ...parsed,
+      ...mediaInfo,
+      downloadedAt: new Date().toISOString(),
+    }, { spaces: 2 });
+
+    onProgress({ status: 'Selesai', progress: 100 });
 
     return {
       success: true,
@@ -221,8 +681,8 @@ export class InstagramPlatform {
       shortcode: parsed.shortcode,
       outputDir,
       files,
-      metadata: mediaInfo,
-      metadataPath
+      metadata,
+      metadataPath,
     };
   }
 
@@ -230,42 +690,10 @@ export class InstagramPlatform {
    * Download story
    */
   async downloadStory(url, parsed, options = {}) {
-    const { onProgress = () => {}, destDir = './downloads/instagram' } = options;
-
-    if (!this.sessionId) {
-      return {
-        success: false,
-        error: 'Session ID required for story downloads. Please provide your Instagram session ID.',
-        instructions: {
-          step1: 'Log in to Instagram in your browser',
-          step2: 'Open Developer Tools (F12)',
-          step3: 'Go to Application > Cookies',
-          step4: 'Find "sessionid" cookie and copy its value',
-          step5: 'Pass it to the setSessionId() method'
-        }
-      };
-    }
-
-    onProgress({ status: 'Fetching story...', progress: 20 });
-
-    const username = parsed.shortcode;
-    const storyId = parsed.secondaryId;
-
-    // Create output directory
-    const outputDir = path.join(destDir, 'stories', username);
-    await fs.ensureDir(outputDir);
-
-    // Story API would require authentication
-    // This is a placeholder for the story download logic
     return {
-      success: true,
+      success: false,
       platform: this.name,
-      contentType: 'story',
-      username,
-      storyId,
-      outputDir,
-      message: 'Story download requires session authentication',
-      files: []
+      error: 'Download story Instagram membutuhkan login dan belum didukung.',
     };
   }
 
@@ -273,62 +701,10 @@ export class InstagramPlatform {
    * Download profile content
    */
   async downloadProfile(url, parsed, options = {}) {
-    const { onProgress = () => {}, destDir = './downloads/instagram', maxPosts = 50 } = options;
-    const username = parsed.shortcode;
-
-    onProgress({ status: `Fetching profile: ${username}`, progress: 10 });
-
-    // Create output directory
-    const outputDir = path.join(destDir, 'profiles', username);
-    await fs.ensureDir(outputDir);
-
-    // Profile info endpoint (would need API key or scraping)
-    const profileInfo = {
-      username,
-      url,
-      note: 'Full profile download requires API authentication',
-      instructions: 'For bulk downloads, consider using instaloader CLI tool'
-    };
-
-    // Save profile info
-    const infoPath = path.join(outputDir, 'profile_info.json');
-    await fs.writeJson(infoPath, profileInfo, { spaces: 2 });
-
-    // Create download script for user
-    const scriptContent = `#!/bin/bash
-# Instagram Profile Downloader Script
-# Uses instaloader - install with: pip install instaloader
-
-# Download all posts
-instaloader --no-videos ${username}
-
-# Download with videos
-# instaloader ${username}
-
-# Download specific tagged posts
-# instaloader "#${username}"
-
-# Download stories (requires login)
-# instaloader --login YOUR_USERNAME --stories ${username}
-`;
-
-    const scriptPath = path.join(outputDir, 'download_profile.sh');
-    await fs.writeFile(scriptPath, scriptContent);
-
     return {
-      success: true,
+      success: false,
       platform: this.name,
-      contentType: 'profile',
-      username,
-      outputDir,
-      profileInfo,
-      scriptPath,
-      message: 'Profile info saved. Use the generated script for bulk downloads.',
-      recommendations: [
-        'pip install instaloader',
-        `instaloader ${username}`,
-        'For stories: instaloader --login YOUR_USERNAME --stories'
-      ]
+      error: 'Download profil Instagram belum didukung. Tempel URL post atau reel.',
     };
   }
 
@@ -339,7 +715,6 @@ instaloader --no-videos ${username}
     return {
       success: false,
       error: 'Highlight downloads require authentication',
-      instructions: 'Use instaloader with --login flag for highlight downloads'
     };
   }
 
@@ -468,63 +843,63 @@ instaloader --no-videos ${username}
    * Download with fallback methods
    */
   async downloadWithFallback(url, parsed, options = {}) {
-    const { destDir = './downloads/instagram' } = options;
-    
-    // Create output directory
+    const { downloadDir, error } = options;
+    const destDir = path.join(downloadDir || process.cwd(), 'downloads', 'instagram');
     const outputDir = path.join(destDir, parsed.contentType || 'media', parsed.shortcode || 'unknown');
     await fs.ensureDir(outputDir);
 
-    // Save URL for manual processing
+    // Save URL for debugging/manual processing
     const infoPath = path.join(outputDir, 'download_info.json');
     await fs.writeJson(infoPath, {
       url,
       ...parsed,
-      status: 'requires_manual_download',
-      alternatives: [
-        'https://snapinsta.app',
-        'https://saveig.app',
-        'https://igram.io',
-        'pip install instaloader'
-      ],
-      commands: {
-        instaloader: `instaloader -- -${parsed.shortcode}`,
-        ytdlp: `yt-dlp "${url}"`
-      },
+      status: 'failed',
+      error: error || 'Download gagal',
       downloadedAt: new Date().toISOString()
     }, { spaces: 2 });
 
     return {
-      success: true,
-      partial: true,
+      success: false,
       platform: this.name,
       outputDir,
-      message: 'API methods failed. Info saved with alternative methods.',
-      alternatives: [
-        'Use yt-dlp for videos: yt-dlp "' + url + '"',
-        'Use instaloader: instaloader -- -' + parsed.shortcode,
-        'Manual download from: snapinsta.app, saveig.app, igram.io'
-      ]
+      error: error || 'Gagal mengunduh media Instagram. Pastikan URL publik dan coba lagi.',
     };
   }
 
   /**
    * HTTP GET request
    */
-  httpGet(url) {
+  httpGet(url, redirects = 0) {
     return new Promise((resolve, reject) => {
       const client = url.startsWith('https') ? https : http;
-      
-      client.get(url, {
+      const request = client.get(url, {
+        timeout: 15000,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           ...(this.sessionId && { 'Cookie': `sessionid=${this.sessionId}` })
         }
       }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 5) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, url).href;
+          resolve(this.httpGet(nextUrl, redirects + 1));
+          return;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          reject(new Error(`HTTP ${res.statusCode}`));
+          return;
+        }
         let data = '';
+        res.setEncoding('utf8');
         res.on('data', chunk => data += chunk);
         res.on('end', () => resolve(data));
-      }).on('error', reject);
+      });
+      request.on('timeout', () => {
+        request.destroy(new Error('Request timeout'));
+      });
+      request.on('error', reject);
     });
   }
 
@@ -535,12 +910,13 @@ instaloader --no-videos ${username}
     return new Promise((resolve, reject) => {
       const urlObj = new URL(url);
       const postData = JSON.stringify(body);
-      
+
       const options = {
         hostname: urlObj.hostname,
         port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
         path: urlObj.pathname + urlObj.search,
         method: 'POST',
+        timeout: 8000,
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(postData),
@@ -550,11 +926,16 @@ instaloader --no-videos ${username}
       };
 
       const client = urlObj.protocol === 'https:' ? https : http;
-      
+
       const req = client.request(options, (res) => {
         let data = '';
+        res.setEncoding('utf8');
         res.on('data', chunk => data += chunk);
         res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            reject(new Error(`HTTP ${res.statusCode}`));
+            return;
+          }
           try {
             resolve(JSON.parse(data));
           } catch (e) {
@@ -563,6 +944,9 @@ instaloader --no-videos ${username}
         });
       });
 
+      req.on('timeout', () => {
+        req.destroy(new Error('Request timeout'));
+      });
       req.on('error', reject);
       req.write(postData);
       req.end();
@@ -572,29 +956,44 @@ instaloader --no-videos ${username}
   /**
    * Download file to disk
    */
-  downloadFile(url, destPath) {
+  downloadFile(url, destPath, redirects = 0) {
     return new Promise((resolve, reject) => {
       const client = url.startsWith('https') ? https : http;
-      const file = fs.createWriteStream(destPath);
-
-      client.get(url, {
+      const request = client.get(url, {
+        timeout: 60000,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
       }, (response) => {
-        if (response.statusCode === 302 || response.statusCode === 301) {
-          // Follow redirect
-          return this.downloadFile(response.headers.location, destPath)
-            .then(resolve)
-            .catch(reject);
+        if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location && redirects < 5) {
+          response.resume();
+          const nextUrl = new URL(response.headers.location, url).href;
+          this.downloadFile(nextUrl, destPath, redirects + 1).then(resolve).catch(reject);
+          return;
         }
 
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          response.resume();
+          reject(new Error(`HTTP ${response.statusCode}`));
+          return;
+        }
+
+        const file = fs.createWriteStream(destPath);
         response.pipe(file);
         file.on('finish', () => {
           file.close();
           resolve(destPath);
         });
-      }).on('error', (err) => {
+        file.on('error', (err) => {
+          fs.unlink(destPath, () => {});
+          reject(err);
+        });
+      });
+
+      request.on('timeout', () => {
+        request.destroy(new Error('Request timeout'));
+      });
+      request.on('error', (err) => {
         fs.unlink(destPath, () => {});
         reject(err);
       });

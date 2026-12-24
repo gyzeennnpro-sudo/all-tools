@@ -29,14 +29,16 @@ import { registerAllPlatforms } from './src/platforms/index.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Get user's Downloads folder
+// Get Galion base folder (downloads are stored under <base>/downloads/<platform>)
 const getUserDownloadsFolder = () => {
   const homeDir = os.homedir();
-  const downloadsPath = path.join(homeDir, 'Downloads', 'Galion');
-  
-  // Ensure the Galion subfolder exists
-  fs.ensureDirSync(downloadsPath);
-  return downloadsPath;
+  const galionHome = process.env.GALION_HOME_DIR
+    ? path.resolve(process.env.GALION_HOME_DIR)
+    : path.join(homeDir, 'Downloads', 'Galion');
+
+  // Ensure the Galion folder exists
+  fs.ensureDirSync(galionHome);
+  return galionHome;
 };
 
 const app = express();
@@ -243,18 +245,34 @@ app.post('/api/download', async (req, res) => {
       return sendError(result.error || 'Download failed');
     }
     
-    // If we have files to download and downloadFiles is true
+    // Download remote files that are not already stored locally
     if (downloadFiles && result.files && result.files.length > 0) {
-      sendProgress({ status: 'Downloading files...', progress: 80 });
-      
-      // Filter out any undefined or invalid URLs
-      const fileUrls = result.files
-        .map(f => f?.downloadUrl || f?.url || f?.src)
-        .filter(url => url && typeof url === 'string');
-      
-      if (fileUrls.length > 0) {
+      const pendingFiles = [];
+
+      for (const file of result.files) {
+        if (!file || typeof file !== 'object') continue;
+        const remoteUrl = file.downloadUrl || file.url || file.src;
+        if (!remoteUrl || typeof remoteUrl !== 'string') continue;
+
+        const localCandidate = file.filePath || file.path || file.filename;
+        if (localCandidate) {
+          const absoluteLocal = path.isAbsolute(localCandidate)
+            ? localCandidate
+            : path.resolve(result.outputDir || process.cwd(), localCandidate);
+          if (await fs.pathExists(absoluteLocal)) continue;
+        }
+
+        pendingFiles.push({
+          url: remoteUrl,
+          filename: file.filename,
+        });
+      }
+
+      if (pendingFiles.length > 0) {
+        sendProgress({ status: 'Downloading files...', progress: 80 });
+
         const fileResults = await downloader.downloadFiles(
-          fileUrls,
+          pendingFiles,
           {
             destDir: result.outputDir,
             onProgress: (p) => {
@@ -265,7 +283,7 @@ app.post('/api/download', async (req, res) => {
             }
           }
         );
-        
+
         result.downloadedFiles = fileResults;
       }
     }
@@ -1402,73 +1420,3 @@ if (!process.env.VERCEL) {
 }
 
 export default app;
-
-// ==============================
-// BROWSER DOWNLOAD ENDPOINT
-// ==============================
-
-/**
- * Serve downloaded file to browser for download
- * GET /api/serve/:filename
- */
-app.get('/api/serve/*splat', (req, res) => {
-  const filePath = req.params.splat;
-  const downloadsDir = getUserDownloadsFolder();
-  const fullPath = path.join(downloadsDir, filePath);
-  
-  // Security: prevent directory traversal
-  if (!fullPath.startsWith(downloadsDir)) {
-    return res.status(403).json({ error: 'Access denied' });
-  }
-  
-  if (!fs.existsSync(fullPath)) {
-    return res.status(404).json({ error: 'File not found' });
-  }
-  
-  const stat = fs.statSync(fullPath);
-  if (stat.isDirectory()) {
-    return res.status(400).json({ error: 'Cannot download directory directly' });
-  }
-  
-  const filename = path.basename(fullPath);
-  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-  res.setHeader('Content-Length', stat.size);
-  res.sendFile(fullPath);
-});
-
-/**
- * List files in downloads directory for browser download selection
- * GET /api/files
- */
-app.get('/api/files', async (req, res) => {
-  const downloadsDir = getUserDownloadsFolder();
-  const { folder } = req.query;
-  
-  const targetDir = folder ? path.join(downloadsDir, folder) : downloadsDir;
-  
-  if (!fs.existsSync(targetDir)) {
-    return res.json({ files: [] });
-  }
-  
-  try {
-    const items = await fs.readdir(targetDir);
-    const files = [];
-    
-    for (const item of items) {
-      const itemPath = path.join(targetDir, item);
-      const stat = await fs.stat(itemPath);
-      files.push({
-        name: item,
-        path: folder ? `${folder}/${item}` : item,
-        isDirectory: stat.isDirectory(),
-        size: stat.size,
-        modified: stat.mtime,
-        downloadUrl: stat.isDirectory() ? null : `/api/serve/${folder ? `${folder}/${item}` : item}`
-      });
-    }
-    
-    res.json({ files });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});

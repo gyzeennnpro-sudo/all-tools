@@ -8,6 +8,16 @@ import axios from 'axios';
 import fs from 'fs-extra';
 import path from 'path';
 import { spawn } from 'child_process';
+import {
+  YTDLP_FILE_MARKER,
+  buildMetadataFromInfo,
+  findSidecarFile,
+  formatYtDlpError,
+  getMediaType,
+  readInfoJsonForFile,
+  resolveYtDlpPath,
+  runYtDlp,
+} from '../core/YtDlpHelper.js';
 
 export class YoutubePlatform {
   constructor(options = {}) {
@@ -20,7 +30,7 @@ export class YoutubePlatform {
     
     this.apiKey = options.apiKey || null;
     this.timeout = options.timeout || 300000;
-    this.ytdlpPath = options.ytdlpPath || 'yt-dlp';
+    this.ytdlpPath = resolveYtDlpPath(options.ytdlpPath);
   }
 
   /**
@@ -78,159 +88,152 @@ export class YoutubePlatform {
    * Download a single video
    */
   async downloadVideo(url, options = {}) {
-    const { 
-      downloadDir, 
+    const {
+      downloadDir,
       onProgress,
       quality = 'best',
-      format = 'mp4',
-      audioOnly = false
+      audioOnly = false,
     } = options;
 
     const videoDir = path.join(downloadDir || process.cwd(), 'downloads', 'youtube');
     await fs.ensureDir(videoDir);
 
-    return new Promise((resolve, reject) => {
-      const args = [
-        '--no-warnings',
-        '--newline',
-        '--progress',
-        '-o', path.join(videoDir, '%(title)s.%(ext)s'),
-        '--write-info-json',
-        '--write-thumbnail',
-        '--write-description',
-        // Long video support - retry on failures
-        '--retries', '10',
-        '--fragment-retries', '10',
-        '--retry-sleep', '5',
-        // Handle slow connections
-        '--socket-timeout', '30',
-        // Continue partial downloads
-        '--continue',
-        // Buffer handling for long videos
-        '--buffer-size', '16K',
-        '--http-chunk-size', '10M'
-      ];
+    const heightLimits = { '1080p': 1080, '720p': 720, '480p': 480, '360p': 360 };
+    const heightLimit = heightLimits[quality] || (audioOnly ? null : 1080);
 
-      if (audioOnly) {
-        args.push('-x', '--audio-format', 'mp3');
-      } else {
-        if (quality === 'best') {
-          args.push('-f', 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best');
-        } else if (quality === '1080p') {
-          args.push('-f', 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]');
-        } else if (quality === '720p') {
-          args.push('-f', 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]');
-        } else if (quality === '480p') {
-          args.push('-f', 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480]');
-        }
-        args.push('--merge-output-format', format);
-      }
+    const args = [
+      '--no-warnings',
+      '--no-playlist',
+      '--newline',
+      '--progress',
+      '-o', path.join(videoDir, '%(title)s.%(ext)s'),
+      '--write-info-json',
+      '--write-thumbnail',
+      '--write-description',
+      '--print', `after_move:${YTDLP_FILE_MARKER}%(filepath)s`,
+      // Long video support - retry on failures
+      '--retries', '10',
+      '--fragment-retries', '10',
+      '--retry-sleep', '5',
+      // Handle slow connections
+      '--socket-timeout', '30',
+      // Continue partial downloads
+      '--continue',
+      // Buffer handling for long videos
+      '--buffer-size', '16K',
+      '--http-chunk-size', '10M',
+    ];
 
-      args.push(url);
+    if (audioOnly) {
+      args.push('-f', 'bestaudio/best', '-x', '--audio-format', 'mp3', '--audio-quality', '0');
+    } else {
+      args.push(
+        '-f',
+        `bestvideo[ext=mp4][height<=${heightLimit}]+bestaudio[ext=m4a]/bestvideo[height<=${heightLimit}]+bestaudio/best[ext=mp4][height<=${heightLimit}]/best[height<=${heightLimit}]/best`,
+        '--merge-output-format', 'mp4'
+      );
+    }
 
-      let videoInfo = {};
-      let progress = 0;
-      let errorMessages = [];
-      let lastOutput = '';
+    args.push('--', url);
 
-      const ytdlp = spawn(this.ytdlpPath, args);
+    if (onProgress) {
+      onProgress({ status: 'Mengambil informasi video...', progress: 10 });
+    }
 
-      ytdlp.stdout.on('data', (data) => {
-        const output = data.toString();
-        lastOutput = output;
-        
-        // Parse progress
-        const progressMatch = output.match(/(\d+\.?\d*)%/);
-        if (progressMatch) {
-          progress = parseFloat(progressMatch[1]);
-          if (onProgress) {
-            // Parse speed and ETA for long videos
-            const speedMatch = output.match(/(\d+\.?\d*\s*[KMG]i?B\/s)/i);
-            const etaMatch = output.match(/ETA\s+(\d+:\d+(?::\d+)?)/);
-            onProgress({ 
-              progress, 
-              status: 'Downloading...',
-              speed: speedMatch ? speedMatch[1] : null,
-              eta: etaMatch ? etaMatch[1] : null
-            });
-          }
-        }
-
-        // Parse info
-        const titleMatch = output.match(/\[download\] Destination: (.+)/);
-        if (titleMatch) {
-          videoInfo.filename = path.basename(titleMatch[1]);
-        }
-      });
-
-      ytdlp.stderr.on('data', (data) => {
-        const errorOutput = data.toString().trim();
-        console.error('yt-dlp error:', errorOutput);
-        // Collect error messages for better error reporting
-        if (errorOutput && !errorOutput.startsWith('WARNING:')) {
-          errorMessages.push(errorOutput);
-        }
-      });
-
-      ytdlp.on('close', async (code) => {
-        if (code === 0) {
-          // Find downloaded files
-          const files = await fs.readdir(videoDir);
-          const newFiles = files.filter(f => 
-            f.endsWith('.mp4') || f.endsWith('.mp3') || 
-            f.endsWith('.webm') || f.endsWith('.mkv')
-          );
-
-          resolve({
-            success: true,
-            type: 'video',
-            url,
-            files: newFiles,
-            outputDir: videoDir
-          });
-        } else {
-          // Build detailed error message
-          let errorMessage = `YouTube download failed (exit code ${code})`;
-          
-          if (errorMessages.length > 0) {
-            // Get the most relevant error message
-            const relevantErrors = errorMessages.filter(e => 
-              e.includes('ERROR:') || e.includes('error') || e.includes('fail')
-            );
-            if (relevantErrors.length > 0) {
-              errorMessage = relevantErrors[relevantErrors.length - 1].replace('ERROR: ', '');
-            } else {
-              errorMessage = errorMessages[errorMessages.length - 1];
-            }
-          }
-          
-          // Check for common issues
-          if (errorMessage.includes('Video unavailable') || errorMessage.includes('Private video')) {
-            errorMessage = 'This video is unavailable or private';
-          } else if (errorMessage.includes('age-restricted') || errorMessage.includes('Sign in')) {
-            errorMessage = 'This video is age-restricted. Try using cookies or signing in to yt-dlp';
-          } else if (errorMessage.includes('copyright') || errorMessage.includes('blocked')) {
-            errorMessage = 'This video is blocked due to copyright or regional restrictions';
-          } else if (errorMessage.includes('live') || errorMessage.includes('premiere')) {
-            errorMessage = 'Cannot download livestreams or premieres that are still in progress';
-          }
-          
-          reject(new Error(errorMessage));
-        }
-      });
-
-      ytdlp.on('error', (err) => {
-        // yt-dlp not installed, return download URL info instead
-        resolve({
-          success: false,
-          type: 'video',
-          url,
-          error: 'yt-dlp not installed. Please install it: pip install yt-dlp',
-          manualDownload: `You can manually download from: ${url}`,
-          outputDir: videoDir
+    const beforeFiles = new Set(await fs.readdir(videoDir));
+    const run = await runYtDlp(this.ytdlpPath, args, {
+      onProgress: (progress) => {
+        if (!onProgress) return;
+        onProgress({
+          status: progress.status || 'Mengunduh video...',
+          progress: 15 + (progress.progress || 0) * 0.75,
+          speed: progress.speed,
+          eta: progress.eta,
         });
-      });
+      },
     });
+
+    if (run.code !== 0) {
+      throw new Error(formatYtDlpError(run, 'Download YouTube gagal'));
+    }
+
+    const mediaPaths = [];
+    const seen = new Set();
+    for (const reportedPath of run.files) {
+      let absolute = path.resolve(reportedPath);
+      if (!(await fs.pathExists(absolute))) {
+        const fallbackPath = path.join(videoDir, path.basename(reportedPath));
+        if (await fs.pathExists(fallbackPath)) absolute = fallbackPath;
+      }
+      if (!(await fs.pathExists(absolute)) || seen.has(absolute)) continue;
+      if (getMediaType(absolute) === 'image') continue;
+      seen.add(absolute);
+      mediaPaths.push(absolute);
+    }
+
+    if (mediaPaths.length === 0) {
+      // Fallback: detect newly created media files compared to before the download
+      const afterFiles = await fs.readdir(videoDir);
+      for (const name of afterFiles) {
+        if (beforeFiles.has(name)) continue;
+        const absolute = path.join(videoDir, name);
+        const kind = getMediaType(absolute);
+        if ((kind === 'video' || kind === 'audio') && !seen.has(absolute)) {
+          seen.add(absolute);
+          mediaPaths.push(absolute);
+        }
+      }
+    }
+
+    if (mediaPaths.length === 0) {
+      throw new Error('Download YouTube gagal: tidak ada file yang dihasilkan.');
+    }
+
+    const firstMedia = mediaPaths[0];
+    const info = await readInfoJsonForFile(firstMedia);
+    const metadata = info
+      ? buildMetadataFromInfo(info, { url })
+      : {
+          title: path.basename(firstMedia, path.extname(firstMedia)),
+          url,
+          downloadedAt: new Date().toISOString(),
+        };
+    if (info?.thumbnail) metadata.thumbnail = info.thumbnail;
+    if (info?.id) metadata.id = info.id;
+
+    const files = [];
+    const addedThumbnails = new Set();
+    for (const mediaPath of mediaPaths) {
+      const stat = await fs.stat(mediaPath);
+      const mediaType = getMediaType(mediaPath);
+      files.push({
+        path: mediaPath,
+        type: mediaType === 'audio' ? 'audio' : 'video',
+        size: stat.size,
+      });
+
+      const thumbnailPath = await findSidecarFile(mediaPath);
+      if (thumbnailPath && !addedThumbnails.has(thumbnailPath)) {
+        addedThumbnails.add(thumbnailPath);
+        const thumbStat = await fs.stat(thumbnailPath);
+        files.push({ path: thumbnailPath, type: 'thumbnail', size: thumbStat.size });
+      }
+    }
+
+    if (onProgress) onProgress({ status: 'Selesai', progress: 100 });
+
+    return {
+      success: true,
+      platform: this.name,
+      contentType: 'video',
+      videoId: info?.id || null,
+      url,
+      outputDir: videoDir,
+      files,
+      metadata,
+      audioOnly: Boolean(audioOnly),
+      quality: audioOnly ? 'audio' : quality,
+    };
   }
 
   /**
@@ -382,18 +385,29 @@ export class YoutubePlatform {
    * Get video info without downloading
    */
   async getVideoInfo(url) {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve) => {
       const args = [
-        '--dump-json',
-        '--no-download',
+        '--dump-single-json',
+        '--skip-download',
+        '--no-warnings',
+        '--',
         url
       ];
 
-      const ytdlp = spawn(this.ytdlpPath, args);
+      const ytdlp = spawn(this.ytdlpPath, args, { windowsHide: true });
       let jsonOutput = '';
+      const errorMessages = [];
 
       ytdlp.stdout.on('data', (data) => {
         jsonOutput += data.toString();
+      });
+
+      ytdlp.stderr.on('data', (data) => {
+        const text = data.toString();
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed && !trimmed.startsWith('WARNING:')) errorMessages.push(trimmed);
+        }
       });
 
       ytdlp.on('close', (code) => {
@@ -424,12 +438,12 @@ export class YoutubePlatform {
             resolve({ success: false, error: 'Failed to parse video info' });
           }
         } else {
-          resolve({ success: false, error: 'yt-dlp not installed' });
+          resolve({ success: false, error: formatYtDlpError({ errorMessages }, 'Gagal mengambil info video') });
         }
       });
 
-      ytdlp.on('error', () => {
-        resolve({ success: false, error: 'yt-dlp not installed' });
+      ytdlp.on('error', (error) => {
+        resolve({ success: false, error: formatYtDlpError({ spawnError: error, errorMessages }, 'Gagal mengambil info video') });
       });
     });
   }

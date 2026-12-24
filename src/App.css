@@ -205,14 +205,43 @@
 
 .downloader-page-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
   margin-bottom: 20px;
+}
+
+.downloader-page-heading {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.downloader-page-kicker {
+  color: #fca5a5;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
 }
 
 .downloader-page-header h1 {
   margin: 0;
   font-size: 1.35rem;
+}
+
+.downloader-page-title {
+  min-width: 0;
+  text-align: left;
+  font-size: 1.35rem;
+  line-height: 1.2;
+}
+
+.downloader-page-subtitle {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  line-height: 1.45;
 }
 
 .gyzen-page-icon {
@@ -223,16 +252,25 @@
 }
 
 .page-back {
-  width: 38px;
+  width: auto;
+  min-width: 38px;
   height: 38px;
-  display: grid;
-  place-items: center;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
   color: var(--text-primary);
   text-decoration: none;
   background: var(--bg-surface);
+  font-size: 0.76rem;
+  font-weight: 700;
+  white-space: nowrap;
 }
+
 
 .downloader-search {
   display: flex;
@@ -302,6 +340,31 @@
 
 .search-button {
   padding: 10px 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.search-button:disabled {
+  cursor: progress;
+  opacity: 0.85;
+}
+
+.loading-spinner {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: loading-spin 0.7s linear infinite;
+}
+
+@keyframes loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .downloader-error {
@@ -317,6 +380,144 @@
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
 }
 
+.platform-result-copy {
+  display: grid;
+  gap: 5px;
+  padding: 0 2px 4px;
+  margin-bottom: 14px;
+}
+
+.platform-result-copy strong {
+  font-size: 0.92rem;
+  line-height: 1.35;
+}
+
+.platform-result-copy span {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.platform-result-caption {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.youtube-format-table {
+  margin-bottom: 16px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  background: rgba(8, 3, 6, 0.38);
+  color: var(--text-primary);
+}
+
+.youtube-format-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.youtube-format-tabs button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 14px 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.youtube-format-tabs button.is-active {
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.16);
+  border-bottom-color: #ef4444;
+  box-shadow: inset 0 -3px #ef4444;
+}
+
+.youtube-format-header,
+.youtube-format-row {
+  display: grid;
+  grid-template-columns: 1fr 0.8fr 1fr;
+  align-items: center;
+  text-align: center;
+}
+
+.youtube-format-header {
+  min-height: 44px;
+  border-bottom: 1px solid rgba(239, 68, 68, 0.25);
+  background: rgba(239, 68, 68, 0.08);
+  color: #fecaca;
+  font-size: 0.78rem;
+}
+
+.youtube-format-row {
+  min-height: 64px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: transparent;
+}
+
+.youtube-format-row:last-child {
+  border-bottom: 0;
+}
+
+.youtube-format-row span,
+.youtube-format-row button {
+  padding: 8px 4px;
+}
+
+.youtube-format-row span {
+  display: grid;
+  gap: 2px;
+  justify-items: center;
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.youtube-format-row small {
+  display: inline-block;
+  margin: 1px;
+  border-radius: 3px;
+  padding: 1px 4px;
+  background: rgba(239, 68, 68, 0.18);
+  color: #fecaca;
+  font-size: 0.65rem;
+}
+
+.youtube-format-row button {
+  margin: 8px;
+  min-height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 8px;
+  padding: 10px 6px;
+  background: linear-gradient(135deg, #ef4444, #b91c1c);
+  color: #fff;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(239, 68, 68, 0.22);
+}
+
+.youtube-format-row button .loading-spinner {
+  width: 13px;
+  height: 13px;
+  border-width: 2px;
+}
+
+.youtube-format-row button:disabled {
+  opacity: 0.85;
+  cursor: progress;
+}
+
 .downloader-profile {
   display: flex;
   align-items: center;
@@ -325,13 +526,22 @@
   border-bottom: 1px solid rgba(255,255,255,.06);
 }
 
+.result-profile {
+  margin-bottom: 14px;
+}
+
+.downloader-profile strong {
+  color: var(--text-main);
+  font-size: 0.94rem;
+}
+
 .downloader-profile img,
 .downloader-profile > span {
   width: 52px;
   height: 52px;
   border-radius: 50%;
   object-fit: cover;
-  background: #6d28d9;
+  background: linear-gradient(135deg, #ef4444, #b91c1c);
   display: grid;
   place-items: center;
   font-weight: 800;
@@ -400,7 +610,7 @@
 }
 
 .format-picker-heading b {
-  color: #c084fc;
+  color: #fca5a5;
   font-size: 0.78rem;
 }
 
@@ -426,9 +636,9 @@
 }
 
 .format-card.is-selected {
-  border-color: #a855f7;
-  background: rgba(168,85,247,.14);
-  box-shadow: 0 0 0 1px rgba(168,85,247,.22);
+  border-color: #ef4444;
+  background: rgba(239, 68, 68, 0.14);
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.24);
 }
 
 .format-radio {
@@ -440,17 +650,17 @@
 }
 
 .format-card.is-selected .format-radio {
-  border-color: #c084fc;
-  box-shadow: inset 0 0 0 3px #24102f;
-  background: #c084fc;
+  border-color: #f87171;
+  box-shadow: inset 0 0 0 3px #2a0d11;
+  background: #f87171;
 }
 
 .format-icon {
   min-width: 42px;
   padding: 6px 5px;
   border-radius: 8px;
-  color: #f0abfc;
-  background: rgba(168,85,247,.18);
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.18);
   font-size: 0.68rem;
   font-weight: 900;
   text-align: center;
@@ -475,16 +685,28 @@
 }
 
 .format-download {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
   margin-top: 12px;
   padding: 12px 16px;
+  border: 0;
   border-radius: 12px;
   color: white;
   background: linear-gradient(135deg, #dc2626, #ef4444);
+  font-family: inherit;
   font-weight: 900;
   text-align: center;
   text-decoration: none;
+  cursor: pointer;
   box-shadow: 0 8px 22px rgba(239,68,68,.22);
+}
+
+.format-download:disabled {
+  cursor: progress;
+  opacity: 0.85;
 }
 
 .downloader-caption-box {
@@ -513,7 +735,7 @@
   border-radius: 10px;
   padding: 9px 12px;
   color: white;
-  background: #6420a8;
+  background: linear-gradient(135deg, #ef4444, #b91c1c);
   font-weight: 800;
 }
 
@@ -635,6 +857,10 @@
   box-shadow: inset 0 0 0 1px rgba(255,255,255,.08);
 }
 
+.photo-actions .loading-spinner {
+  margin: 0 auto;
+}
+
 .photo-slides {
   display: grid;
   gap: 18px;
@@ -671,15 +897,25 @@
 
 .photo-download-slide {
   min-height: 48px;
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 18px;
+  border: 0;
   border-radius: 8px;
   color: white;
   background: linear-gradient(135deg, #ef4444, #b91c1c);
+  font-family: inherit;
+  font-size: 0.9rem;
   text-decoration: none;
   font-weight: 900;
+  cursor: pointer;
+}
+
+.photo-download-slide:disabled {
+  cursor: progress;
+  opacity: 0.85;
 }
 
 @media (max-width: 520px) {
@@ -724,7 +960,7 @@
     to top,
     var(--bg-base) 0%,
     rgba(11, 5, 7, 0.62) 32%,
-    rgba(11, 5, 7, 0.05) 100%
+    rgba(11, 5, 7, 0) 100%
   );
   pointer-events: none;
 }
@@ -924,8 +1160,9 @@
 .pill-icon-svg {
   width: 14px;
   height: 14px;
-  color: var(--red-soft);
+  color: #ff9d00;
 }
+
 
 .vvip-pill {
   background: linear-gradient(
@@ -1092,8 +1329,15 @@
   min-height: 2.2em;
 }
 
-.tool-badge {
+.tool-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
   margin-top: 12px;
+}
+
+.tool-badge {
   padding: 4px 11px;
   border-radius: 999px;
   background: rgba(239, 68, 68, 0.14);
@@ -1483,6 +1727,10 @@
 
 /* Responsive tweaks */
 @media (max-width: 420px) {
+  .page-back span:last-child {
+    display: none;
+  }
+
   .top-bar {
     padding: 9px 10px;
   }

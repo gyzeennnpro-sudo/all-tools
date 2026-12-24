@@ -3,7 +3,13 @@
   "functions": {
     "api/[...path].js": {
       "memory": 3008,
-      "maxDuration": 300
+      "maxDuration": 300,
+      "includeFiles": "bin/**"
     }
-  }
+  },
+  "rewrites": [
+    { "source": "/tiktok-downloader", "destination": "/" },
+    { "source": "/youtube-downloader", "destination": "/" },
+    { "source": "/instagram-downloader", "destination": "/" }
+  ]
 }

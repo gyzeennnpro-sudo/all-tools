@@ -1,27 +1,32 @@
-import app, { initializeSystems } from '../server/galion-universal-downloader/server.js';
+import { createGateway } from '../server/gateway.mjs'
 
-let initialized;
+let appPromise
 
-async function ensureInitialized() {
-  if (!initialized) {
-    initialized = initializeSystems();
+function getApp() {
+  if (!appPromise) {
+    appPromise = createGateway().catch((error) => {
+      appPromise = null
+      throw error
+    })
   }
-  await initialized;
+  return appPromise
 }
 
 export default async function handler(req, res) {
   try {
-    await ensureInitialized();
-    return app(req, res);
+    const app = await getApp()
+    return app(req, res)
   } catch (error) {
-    console.error('Galion initialization failed', error);
-    res.status(500).json({
-      error: 'Galion tidak dapat dimuat pada runtime ini',
-      detail: error.message,
-    });
+    console.error('Gateway initialization failed', error)
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: 'Server gagal dimuat pada runtime ini',
+        detail: error.message,
+      })
+    }
   }
 }
 
 export const config = {
   maxDuration: 300,
-};
+}

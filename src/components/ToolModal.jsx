@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { CloseIcon, ToolCardIcon } from './Icons'
-import { downloadVideo } from '../services/downloaderApi'
+import { downloadVideo, fileUrl as buildFileUrl } from '../services/downloaderApi'
 
 function utf8ToBase64(str) {
   const bytes = new TextEncoder().encode(str)
@@ -75,15 +75,13 @@ export function ToolModal({ tool, onClose }) {
           files.find((file) => file.type === 'video_no_watermark') ||
           files.find((file) => file.type === 'video_watermark') ||
           files.find((file) => file.path?.toLowerCase().endsWith('.mp4'))
-        const fileUrl = videoFile?.path
-          ? `${import.meta.env.VITE_API_URL || 'http://localhost:3000'}/api/files/${videoFile.path.replace(/^downloads[\\/]/, '').replaceAll('\\', '/')}`
-          : null
+        const downloadUrl = buildFileUrl(videoFile?.path)
         setResult({
           type: 'preview',
           title: data.result?.metadata?.title || `${tool.name} Siap`,
           meta: `Format ${tool.badge} • ${trimmed}`,
-          note: fileUrl ? 'Video berhasil diproses.' : 'Download selesai, tetapi file MP4 tidak ditemukan.',
-          downloadUrl: fileUrl,
+          note: downloadUrl ? 'Video berhasil diproses.' : 'Download selesai, tetapi file MP4 tidak ditemukan.',
+          downloadUrl,
         })
       } catch (submitError) {
         setError(submitError.message)

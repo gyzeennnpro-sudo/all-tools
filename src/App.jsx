@@ -299,7 +299,12 @@ function App() {
                   className="tool-card"
                   onClick={() => {
                     if (tool.category === 'downloader') {
-                      window.location.href = '/tiktok-downloader'
+                      const routes = {
+                        'Tiktok Downloader': '/tiktok-downloader',
+                        'YouTube Downloader': '/youtube-downloader',
+                        'Instagram Downloader': '/instagram-downloader',
+                      }
+                      window.location.href = routes[tool.id] || '/tiktok-downloader'
                       return
                     }
                     setSelectedTool(tool)
@@ -310,7 +315,11 @@ function App() {
                   </span>
                   <span className="tool-name">{tool.name}</span>
                   <span className="tool-desc">{tool.description}</span>
-                  <span className="tool-badge">{tool.badge}</span>
+                  <span className="tool-badges">
+                    {(tool.badges || [tool.badge]).filter(Boolean).map((badge) => (
+                      <span className="tool-badge" key={badge}>{badge}</span>
+                    ))}
+                  </span>
                   <span className="tool-arrow" aria-hidden="true">
                     <ArrowRightIcon className="arrow-svg" />
                   </span>
