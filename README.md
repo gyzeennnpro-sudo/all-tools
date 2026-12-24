@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # All Tools GYZN
 
 Kumpulan tools web (React + Vite) dengan downloader TikTok, YouTube, dan Instagram yang berjalan di Express. Frontend dan backend berada dalam satu repo dan bisa dideploy penuh ke Vercel.
@@ -90,3 +91,7 @@ Catatan:
 npm run build
 npm run lint
 ```
+=======
+# all-tools
+my tools downloader
+>>>>>>> c208c7b49ea88822ef77ac23daddfdb0b3547bd3
