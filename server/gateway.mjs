@@ -464,20 +464,12 @@ async function runYouTubeYtDlp(extraArgs, options = {}) {
   const { timeoutMs = 120 * 1000 } = options
   const deadline = Date.now() + timeoutMs
 
-  const direct = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs), {
-    timeoutMs: Math.max(1000, deadline - Date.now()),
-  })
-  if (direct.code === 0 || direct.timedOut) return direct
-
   const proxyUrl = await ensureYouTubeProxy()
-  if (!proxyUrl) return direct
-  const remaining = deadline - Date.now()
-  if (remaining < 5000) return direct
-
-  const proxyRun = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs, proxyUrl), {
-    timeoutMs: remaining,
-  })
-  if (proxyRun.code !== 0) {
+  if (proxyUrl) {
+    const proxyRun = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs, proxyUrl), {
+      timeoutMs: Math.max(1000, deadline - Date.now()),
+    })
+    if (proxyRun.code === 0 || proxyRun.timedOut) return proxyRun
     if (usqueProcess) {
       try {
         usqueProcess.kill('SIGKILL')
@@ -487,7 +479,15 @@ async function runYouTubeYtDlp(extraArgs, options = {}) {
     usqueProxyUrl = null
     usqueProxyPromise = null
   }
-  return proxyRun
+
+  const remaining = deadline - Date.now()
+  if (remaining < 1000) {
+    return proxyRun || { code: -1, files: [], errorMessages: ['Waktu habis'] }
+  }
+
+  return runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs), {
+    timeoutMs: remaining,
+  })
 }
 
 function normalizeAnalyze(data) {
