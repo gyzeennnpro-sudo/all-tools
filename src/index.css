@@ -21,6 +21,10 @@
   box-sizing: border-box;
 }
 
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
 html,
 body {
   margin: 0;
@@ -31,6 +35,8 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   scrollbar-width: none;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 html::-webkit-scrollbar,
@@ -61,6 +67,15 @@ button:disabled {
 :focus-visible {
   outline: 2px solid #fca5a5;
   outline-offset: 2px;
+}
+
+button:focus:not(:focus-visible),
+a[href]:focus:not(:focus-visible),
+input:focus:not(:focus-visible),
+textarea:focus:not(:focus-visible),
+select:focus:not(:focus-visible),
+[role='button']:focus:not(:focus-visible) {
+  outline: none;
 }
 
 p,

@@ -1,5 +1,4 @@
-import { useMemo, useState } from 'react'
-import heroPoster from './assets/anime.mp4'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import heroBanner from './assets/anime.mp4'
 import { InfoModal } from './components/InfoModal'
 import {
@@ -34,9 +33,29 @@ function App() {
   const [selectedTool, setSelectedTool] = useState(null)
   const [infoSection, setInfoSection] = useState(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const heroVideoRef = useRef(null)
 
   const clientInfo = useClientInfo()
   const player = useMusicPlayer()
+
+  useEffect(() => {
+    const video = heroVideoRef.current
+    if (!video) return undefined
+
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          video.play().catch(() => {})
+        } else {
+          video.pause()
+        }
+      },
+      { threshold: 0.15 }
+    )
+
+    observer.observe(video)
+    return () => observer.disconnect()
+  }, [])
 
   const filteredTools = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -163,8 +182,8 @@ function App() {
       <main className="main-content">
         <section className="hero-banner" aria-label="Banner All Tools GYZN">
           <video
+            ref={heroVideoRef}
             src={heroBanner}
-            poster={heroPoster}
             className="hero-img"
             width="1280"
             height="720"
@@ -172,7 +191,8 @@ function App() {
             muted
             loop
             playsInline
-            preload="auto"
+            preload="metadata"
+            decoding="async"
             aria-hidden="true"
           />
           <div className="hero-scrim" aria-hidden="true" />
