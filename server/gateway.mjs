@@ -979,35 +979,13 @@ export async function createGateway() {
       zoo: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
       rick: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     }
-    const summarize = (run, ms) => {
-      if (run.code !== 0) {
-        return {
-          code: run.code,
-          ms,
-          errors: (run.errorMessages || []).slice(-2).map((line) => line.slice(0, 220)),
-        }
-      }
-      try {
-        const info = JSON.parse(run.stdout)
-        const formats = info.formats || []
-        return {
-          code: 0,
-          ms,
-          title: info.title,
-          formats: formats.length,
-          heights: [...new Set(formats.map((f) => f.height).filter(Boolean))].sort((a, b) => b - a),
-          audioAbrs: [...new Set(formats.filter((f) => f.vcodec === 'none' && f.abr).map((f) => Math.round(f.abr)))].sort((a, b) => b - a),
-        }
-      } catch {
-        return { code: run.code, ms, parseError: true, stdoutLength: run.stdout.length }
-      }
-    }
-    const test = async (useProxy, client, url) => {
+    const clients = 'ios_producer,web_embedded,mweb'
+    const attempt = async (useProxy, url) => {
       const args = [
         ...runtimeArgs,
         ...(useProxy && proxyUrl ? ['--proxy', proxyUrl] : []),
         '--extractor-args',
-        `youtube:player_client=${client}`,
+        `youtube:player_client=${clients}`,
         '--dump-json',
         '--no-warnings',
         '--no-playlist',
@@ -1015,23 +993,37 @@ export async function createGateway() {
         url,
       ]
       const started = Date.now()
-      const run = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs: 35000 })
-      return summarize(run, Date.now() - started)
+      const run = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs: 30000 })
+      const ms = Date.now() - started
+      if (run.code === 0) {
+        try {
+          const info = JSON.parse(run.stdout)
+          const formats = info.formats || []
+          return {
+            ok: true,
+            ms,
+            title: info.title,
+            formats: formats.length,
+            heights: [...new Set(formats.map((f) => f.height).filter(Boolean))].sort((a, b) => b - a),
+            audio: formats.filter((f) => f.vcodec === 'none' && f.abr).length,
+          }
+        } catch {
+          return { ok: false, ms, error: 'parse' }
+        }
+      }
+      const err = (run.errorMessages || []).find((line) => line.includes('ERROR')) || (run.errorMessages || [])[0] || ''
+      return { ok: false, ms, error: err.slice(0, 120) }
     }
 
     const results = {}
-    results.direct_zoo_ios_producer = await test(false, 'ios_producer', targets.zoo)
-    results.proxy_zoo_ios_producer = await test(true, 'ios_producer', targets.zoo)
-    results.direct_rick_ios_producer = await test(false, 'ios_producer', targets.rick)
-    results.proxy_rick_ios_producer = await test(true, 'ios_producer', targets.rick)
-    results.proxy_rick_web_embedded = await test(true, 'web_embedded', targets.rick)
-
-    res.json({
-      platform: process.platform,
-      proxyUrl,
-      runtimeArgs,
-      results,
-    })
+    for (const [name, url] of Object.entries(targets)) {
+      results[name] = { direct: [], proxy: [] }
+      for (let i = 0; i < 3; i += 1) {
+        results[name].direct.push(await attempt(false, url))
+        results[name].proxy.push(await attempt(true, url))
+      }
+    }
+    res.json({ proxyUrl, runtimeArgs, results })
   })
 
   app.post('/api/youtube/formats', async (req, res) => {
