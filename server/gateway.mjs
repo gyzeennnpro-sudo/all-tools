@@ -942,6 +942,98 @@ export async function createGateway() {
     })
   })
 
+  app.get('/api/youtube/debug', async (req, res) => {
+    if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
+    const url = req.query.url || 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
+    const runtimeArgs = getYouTubeRuntimeArgs()
+    const summarize = (run, ms) => ({
+      code: run.code,
+      ms,
+      stdoutLen: (run.stdout || '').length,
+      errors: (run.errorMessages || []).slice(-4).map((line) => line.slice(0, 240)),
+    })
+
+    const directStart = Date.now()
+    const direct = await runYtDlp(
+      resolveYtDlpPath(),
+      [...runtimeArgs, ...YOUTUBE_CLIENT_ARGS, '--dump-json', '--no-warnings', '--no-playlist', '--', url],
+      { timeoutMs: 45000 },
+    )
+    const resultDirect = summarize(direct, Date.now() - directStart)
+
+    const proxyUrl = await ensureYouTubeProxy()
+    const proxyInfo = {
+      proxyUrl,
+      alive: Boolean(usqueProcess && usqueProcess.exitCode === null),
+      configSize: 0,
+    }
+    try {
+      const stat = await fs.stat(path.join(os.tmpdir(), 'all-tools', 'usque', 'config.json'))
+      proxyInfo.configSize = stat.size
+    } catch (error) {
+      proxyInfo.configError = error.message
+    }
+    let resultProxy1 = null
+    if (proxyUrl) {
+      const started = Date.now()
+      const run = await runYtDlp(
+        resolveYtDlpPath(),
+        [...runtimeArgs, ...YOUTUBE_CLIENT_ARGS, '--proxy', proxyUrl, '--dump-json', '--no-warnings', '--no-playlist', '--', url],
+        { timeoutMs: 45000 },
+      )
+      resultProxy1 = summarize(run, Date.now() - started)
+    }
+
+    if (usqueProcess) {
+      try {
+        usqueProcess.kill('SIGKILL')
+      } catch {}
+    }
+    usqueProcess = null
+    usqueProxyUrl = null
+    usqueProxyPromise = null
+    await fs.remove(path.join(os.tmpdir(), 'all-tools', 'usque')).catch(() => {})
+    const freshStart = Date.now()
+    let freshError = null
+    let proxyUrl2 = null
+    try {
+      proxyUrl2 = await ensureYouTubeProxy()
+    } catch (error) {
+      freshError = error.message
+    }
+    const freshMs = Date.now() - freshStart
+    let resultProxy2 = null
+    let resultProxyWebEmbedded = null
+    if (proxyUrl2) {
+      const started = Date.now()
+      const run = await runYtDlp(
+        resolveYtDlpPath(),
+        [...runtimeArgs, ...YOUTUBE_CLIENT_ARGS, '--proxy', proxyUrl2, '--dump-json', '--no-warnings', '--no-playlist', '--', url],
+        { timeoutMs: 45000 },
+      )
+      resultProxy2 = summarize(run, Date.now() - started)
+      const started2 = Date.now()
+      const run2 = await runYtDlp(
+        resolveYtDlpPath(),
+        [...runtimeArgs, '--extractor-args', 'youtube:player_client=web_embedded', '--proxy', proxyUrl2, '--dump-json', '--no-warnings', '--no-playlist', '--', url],
+        { timeoutMs: 45000 },
+      )
+      resultProxyWebEmbedded = summarize(run2, Date.now() - started2)
+    }
+
+    res.json({
+      runtimeArgs,
+      direct: resultDirect,
+      proxyInfo,
+      resultProxy1,
+      freshMs,
+      proxyUrl2,
+      freshError,
+      resultProxy2,
+      resultProxyWebEmbedded,
+    })
+  })
+
   app.get('/api/platforms', (_req, res) => {
     res.json(platformManager.getRegisteredPlatforms())
   })
