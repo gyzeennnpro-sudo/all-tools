@@ -726,42 +726,38 @@ export async function createGateway() {
     const tests = [
       { name: 'baseline', extra: [] },
       { name: 'nodejs', extra: ['--js-runtimes', nodeRuntime] },
-      { name: 'nodejs-path', extra: ['--js-runtimes', 'node'] },
       { name: 'nodejs-ladder', extra: ['--js-runtimes', nodeRuntime, '--extractor-args', ladder] },
-      { name: 'ladder-nonode', extra: ['--extractor-args', ladder] },
-      ...['default', 'android_vr', 'android', 'ios', 'web_embedded', 'web_safari', 'mweb', 'tv', 'tv_simply', 'tv_downgraded', 'tv_samsung', 'web', 'visionos'].map((client) => ({
+      ...['android_vr', 'web_embedded', 'tv_simply', 'ios', 'mweb', 'tv_downgraded', 'web_safari', 'tv_samsung'].map((client) => ({
         name: `nodejs-${client}`,
         extra: ['--js-runtimes', nodeRuntime, '--extractor-args', `youtube:player_client=${client}`],
       })),
-      { name: 'nojs-android_vr', extra: ['--extractor-args', 'youtube:player_client=android_vr'] },
     ]
-    const results = await Promise.all(
-      tests.map(async (test) => {
-        const started = Date.now()
-        const run = await runYtDlp(resolveYtDlpPath(), [...test.extra, ...baseArgs], { timeoutMs: 25000 })
-        let summary = null
-        if (run.code === 0) {
-          try {
-            const info = JSON.parse(run.stdout)
-            const format = info.formats?.[0] || {}
-            summary = {
-              title: info.title,
-              formats: info.formats?.length,
-              firstFormat: `${format.format_id}:${format.ext}:${format.height || ''}:${format.vcodec || ''}:${format.acodec || ''}`,
-            }
-          } catch {
-            summary = { parseError: true, length: run.stdout.length }
+    const results = []
+    for (const test of tests) {
+      const started = Date.now()
+      const run = await runYtDlp(resolveYtDlpPath(), [...test.extra, ...baseArgs], { timeoutMs: 30000 })
+      let summary = null
+      if (run.code === 0) {
+        try {
+          const info = JSON.parse(run.stdout)
+          const format = info.formats?.[0] || {}
+          summary = {
+            title: info.title,
+            formats: info.formats?.length,
+            firstFormat: `${format.format_id}:${format.ext}:${format.height || ''}:${format.vcodec || ''}:${format.acodec || ''}`,
           }
+        } catch {
+          summary = { parseError: true, length: run.stdout.length }
         }
-        return {
-          name: test.name,
-          code: run.code,
-          ms: Date.now() - started,
-          errors: (run.errorMessages || []).slice(-3).map((line) => line.slice(0, 240)),
-          summary,
-        }
-      }),
-    )
+      }
+      results.push({
+        name: test.name,
+        code: run.code,
+        ms: Date.now() - started,
+        errors: (run.errorMessages || []).slice(-4).map((line) => line.slice(0, 300)),
+        summary,
+      })
+    }
     const time = await new Promise((resolve) => {
       const child = spawn(process.execPath, ['--version'], { windowsHide: true })
       let out = ''
@@ -769,12 +765,18 @@ export async function createGateway() {
       child.on('close', () => resolve(out.trim()))
       child.on('error', () => resolve('error'))
     })
+    let tmpStats = null
+    try {
+      const st = await fs.statfs(os.tmpdir())
+      tmpStats = { bsize: st.bsize, blocks: st.blocks, bfree: st.bfree, bavail: st.bavail }
+    } catch {}
     res.json({
       platform: process.platform,
       node: process.version,
       execPath: process.execPath,
       nodeVersion: time,
       ytdlp: resolveYtDlpPath(),
+      tmpStats,
       results,
     })
   })
