@@ -975,54 +975,68 @@ export async function createGateway() {
     if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
     const runtimeArgs = getYouTubeRuntimeArgs()
     const proxyUrl = await ensureYouTubeProxy()
-    const targets = {
-      zoo: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
-      rick: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-    }
     const clients = 'ios_producer,web_embedded,mweb'
-    const attempt = async (useProxy, url) => {
+    const run = async ({ url, clientArgs = ['--extractor-args', `youtube:player_client=${clients}`], useProxy = false, verbose = false, timeoutMs = 40000 }) => {
       const args = [
         ...runtimeArgs,
         ...(useProxy && proxyUrl ? ['--proxy', proxyUrl] : []),
-        '--extractor-args',
-        `youtube:player_client=${clients}`,
+        ...(verbose ? ['-v'] : ['--no-warnings']),
+        ...clientArgs,
         '--dump-json',
-        '--no-warnings',
         '--no-playlist',
         '--',
         url,
       ]
       const started = Date.now()
-      const run = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs: 30000 })
+      const out = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs })
       const ms = Date.now() - started
-      if (run.code === 0) {
+      if (out.code === 0) {
         try {
-          const info = JSON.parse(run.stdout)
-          const formats = info.formats || []
+          const info = JSON.parse(out.stdout)
           return {
             ok: true,
             ms,
             title: info.title,
-            formats: formats.length,
-            heights: [...new Set(formats.map((f) => f.height).filter(Boolean))].sort((a, b) => b - a),
-            audio: formats.filter((f) => f.vcodec === 'none' && f.abr).length,
+            formats: (info.formats || []).length,
+            heights: [...new Set((info.formats || []).map((f) => f.height).filter(Boolean))].sort((a, b) => b - a),
           }
         } catch {
           return { ok: false, ms, error: 'parse' }
         }
       }
-      const err = (run.errorMessages || []).find((line) => line.includes('ERROR')) || (run.errorMessages || [])[0] || ''
-      return { ok: false, ms, error: err.slice(0, 120) }
+      const lines = (out.errorMessages || []).filter((line) =>
+        /JavaScript|jsc|runtime|nsig|player|PO Token|ERROR|challenge|Sign in|n challenge|EJS|ejs|node/i.test(line),
+      )
+      return {
+        ok: false,
+        ms,
+        errCount: (out.errorMessages || []).length,
+        relevant: lines.slice(-14).map((line) => line.slice(0, 260)),
+      }
     }
 
     const results = {}
-    for (const [name, url] of Object.entries(targets)) {
-      results[name] = { direct: [], proxy: [] }
-      for (let i = 0; i < 3; i += 1) {
-        results[name].direct.push(await attempt(false, url))
-        results[name].proxy.push(await attempt(true, url))
-      }
-    }
+    results.zooVerboseDirect = await run({
+      url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      verbose: true,
+    })
+    results.zooVerboseProxy = await run({
+      url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      useProxy: true,
+      verbose: true,
+    })
+    results.zooWebEmbeddedDirect = await run({
+      url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      clientArgs: ['--extractor-args', 'youtube:player_client=web_embedded'],
+    })
+    results.zooWebEmbeddedProxy = await run({
+      url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      clientArgs: ['--extractor-args', 'youtube:player_client=web_embedded'],
+      useProxy: true,
+    })
+    results.gangnamDirect = await run({ url: 'https://www.youtube.com/watch?v=9bZkp7q19f0' })
+    results.despacitoDirect = await run({ url: 'https://www.youtube.com/watch?v=kJQP7kiw5Fk' })
+
     res.json({ proxyUrl, runtimeArgs, results })
   })
 
