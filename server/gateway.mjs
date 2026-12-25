@@ -457,7 +457,7 @@ function getYouTubeRuntimeArgs() {
 
 const YOUTUBE_CLIENT_ARGS = [
   '--extractor-args',
-  'youtube:player_client=web_embedded,mweb,android,ios',
+  'youtube:player_client=ios_producer,web_embedded,mweb',
 ]
 
 function buildYouTubeYtDlpArgs(extraArgs, proxyUrl) {
@@ -495,14 +495,12 @@ async function runYouTubeYtDlp(extraArgs, options = {}) {
     }
   }
 
-  const remaining = deadline - Date.now()
-  if (remaining < 1000) {
-    return { code: -1, files: [], errorMessages: ['Waktu habis'] }
-  }
-
-  return runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs), {
-    timeoutMs: remaining,
+  const direct = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs), {
+    timeoutMs: Math.max(1000, deadline - Date.now()),
   })
+  if (direct.code === 0 || direct.timedOut) return direct
+
+  return direct
 }
 
 function normalizeAnalyze(data) {
