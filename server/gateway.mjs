@@ -457,7 +457,7 @@ function getYouTubeRuntimeArgs() {
 
 const YOUTUBE_CLIENT_ARGS = [
   '--extractor-args',
-  'youtube:player_client=ios_producer,web_embedded,mweb',
+  'youtube:player_client=web_embedded,mweb,android,ios',
 ]
 
 function buildYouTubeYtDlpArgs(extraArgs, proxyUrl) {
