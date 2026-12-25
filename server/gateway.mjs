@@ -973,171 +973,66 @@ export async function createGateway() {
 
   app.get('/api/youtube/diag', async (req, res) => {
     if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
-    const url = 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
-    const proxyStarted = Date.now()
-    const proxyUrl = await ensureYouTubeProxy()
-    const proxyMs = Date.now() - proxyStarted
     const runtimeArgs = getYouTubeRuntimeArgs()
+    const proxyUrl = await ensureYouTubeProxy()
+    const targets = {
+      zoo: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      rick: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    }
+    const summarize = (run, ms) => {
+      if (run.code !== 0) {
+        return {
+          code: run.code,
+          ms,
+          errors: (run.errorMessages || []).slice(-2).map((line) => line.slice(0, 220)),
+        }
+      }
+      try {
+        const info = JSON.parse(run.stdout)
+        const formats = info.formats || []
+        return {
+          code: 0,
+          ms,
+          title: info.title,
+          formats: formats.length,
+          heights: [...new Set(formats.map((f) => f.height).filter(Boolean))].sort((a, b) => b - a),
+          audioAbrs: [...new Set(formats.filter((f) => f.vcodec === 'none' && f.abr).map((f) => Math.round(f.abr)))].sort((a, b) => b - a),
+        }
+      } catch {
+        return { code: run.code, ms, parseError: true, stdoutLength: run.stdout.length }
+      }
+    }
+    const test = async (useProxy, client, url) => {
+      const args = [
+        ...runtimeArgs,
+        ...(useProxy && proxyUrl ? ['--proxy', proxyUrl] : []),
+        '--extractor-args',
+        `youtube:player_client=${client}`,
+        '--dump-json',
+        '--no-warnings',
+        '--no-playlist',
+        '--',
+        url,
+      ]
+      const started = Date.now()
+      const run = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs: 35000 })
+      return summarize(run, Date.now() - started)
+    }
+
     const results = {}
-
-    const pickTrace = (raw) => {
-      const out = {}
-      for (const line of String(raw || '').split(/\r?\n/)) {
-        const idx = line.indexOf('=')
-        if (idx > 0) {
-          const key = line.slice(0, idx)
-          if (['ip', 'loc', 'colo', 'warp'].includes(key)) out[key] = line.slice(idx + 1)
-        }
-      }
-      if (!Object.keys(out).length) out.raw = String(raw || '').slice(0, 200)
-      return out
-    }
-
-    if (proxyUrl) {
-      const port = Number(new URL(proxyUrl).port)
-      results.usqueAlive = Boolean(usqueProcess && usqueProcess.exitCode === null)
-      results.traceDirect = await fetch('https://www.cloudflare.com/cdn-cgi/trace', {
-        signal: AbortSignal.timeout(10000),
-      })
-        .then((r) => r.text())
-        .then(pickTrace)
-        .catch((error) => ({ error: error.message }))
-      results.traceProxy = await socks5HttpsGet(port, 'www.cloudflare.com', '/cdn-cgi/trace', 15000)
-        .then(pickTrace)
-        .catch((error) => ({ error: error.message }))
-
-      const fmtStart = Date.now()
-      const fmtRun = await runYtDlp(
-        resolveYtDlpPath(),
-        [...runtimeArgs, '--proxy', proxyUrl, '--dump-json', '--no-warnings', '--no-playlist', '--', url],
-        { timeoutMs: 60000 },
-      )
-      let formatsSummary = null
-      if (fmtRun.code === 0) {
-        try {
-          const info = JSON.parse(fmtRun.stdout)
-          formatsSummary = {
-            title: info.title,
-            formats: info.formats?.length,
-            heights: [...new Set((info.formats || []).map((f) => f.height).filter(Boolean))],
-          }
-        } catch {
-          formatsSummary = { parseError: true, length: fmtRun.stdout.length }
-        }
-      }
-      results.formatsViaProxy = {
-        code: fmtRun.code,
-        ms: Date.now() - fmtStart,
-        errors: (fmtRun.errorMessages || []).slice(-3).map((line) => line.slice(0, 300)),
-        summary: formatsSummary,
-      }
-    }
+    results.direct_zoo_ios_producer = await test(false, 'ios_producer', targets.zoo)
+    results.proxy_zoo_ios_producer = await test(true, 'ios_producer', targets.zoo)
+    results.direct_rick_ios_producer = await test(false, 'ios_producer', targets.rick)
+    results.proxy_rick_ios_producer = await test(true, 'ios_producer', targets.rick)
+    results.proxy_rick_web_embedded = await test(true, 'web_embedded', targets.rick)
 
     res.json({
       platform: process.platform,
-      node: process.version,
-      runtimeArgs,
-      usqueBinary: findUsqueBinary(),
-      configuredProxy: Boolean(process.env.YOUTUBE_PROXY_URL || process.env.YTDLP_PROXY),
       proxyUrl,
-      proxyMs,
+      runtimeArgs,
       results,
     })
   })
-
-  app.get('/api/platforms', (_req, res) => {
-    res.json(platformManager.getRegisteredPlatforms())
-  })
-
-  app.post('/api/parse', async (req, res, next) => {
-    try {
-      const url = req.body?.url || req.query.url
-      if (!isValidHttpUrl(url)) return res.status(400).json({ error: 'URL tidak valid' })
-      res.json(await platformManager.parseUrl(url))
-    } catch (error) {
-      next(error)
-    }
-  })
-
-  async function handleAnalyze(req, res, next) {
-    try {
-      const url = req.query.url || req.body?.url
-      if (!isValidHttpUrl(url)) return res.status(400).json({ error: 'URL tidak valid' })
-      const data = await platformManager.parseUrl(url)
-      res.json(normalizeAnalyze(data))
-    } catch (error) {
-      next(error)
-    }
-  }
-
-  app.post('/api/analyze', handleAnalyze)
-  app.post('/api/info', handleAnalyze)
-  app.get('/api/analyze', handleAnalyze)
-
-  async function handleDownload(req, res) {
-    const url = req.query.url || req.body?.url
-    if (!isValidHttpUrl(url)) {
-      return res.status(400).json({ error: 'URL tidak valid' })
-    }
-
-    const platformId = platformManager.detectPlatform(url)
-    if (!platformManager.platforms.has(platformId)) {
-      return res.status(400).json({
-        error: 'URL tidak didukung. Gunakan link TikTok, YouTube, atau Instagram.',
-      })
-    }
-
-    const events = []
-    const pushProgress = (event) => {
-      events.push({ type: 'progress', ...event })
-    }
-
-    pushProgress({ status: 'Detecting platform...', progress: 5 })
-
-    try {
-      const parsed = await platformManager.parseUrl(url)
-      pushProgress({
-        status: `Detected: ${parsed.platformId} - ${parsed.contentType}`,
-        progress: 10,
-        platform: parsed.platformId,
-        contentType: parsed.contentType,
-      })
-      pushProgress({ status: 'Fetching content...', progress: 20 })
-
-      const clientOptions =
-        req.body?.options && typeof req.body.options === 'object' ? req.body.options : {}
-      const result = await platformManager.download(url, {
-        ...clientOptions,
-        remoteOnly: true,
-        downloadDir: galionHomeDir,
-        onProgress: (progress = {}) => {
-          pushProgress({
-            ...progress,
-            status: progress.status || 'Downloading...',
-            progress: 20 + (Number(progress.progress) || 0) * 0.6,
-          })
-        },
-      })
-
-      if (!result || result.success === false) {
-        const message = result?.error || 'Gagal memproses download'
-        events.push({ type: 'error', message })
-        return res.status(502).json({ error: message, events })
-      }
-
-      const persisted = await persistResultToStorage(result)
-      pushProgress({ status: 'Complete!', progress: 100 })
-      events.push({ type: 'complete', result: persisted })
-      res.json({ status: 'complete', events, result: persisted })
-    } catch (error) {
-      const message = error.message || 'Gagal memproses download'
-      events.push({ type: 'error', message })
-      res.status(error.status || 502).json({ error: message, events })
-    }
-  }
-
-  app.post('/api/download', handleDownload)
-  app.get('/api/download', handleDownload)
 
   app.post('/api/youtube/formats', async (req, res) => {
     const url = req.body?.url
