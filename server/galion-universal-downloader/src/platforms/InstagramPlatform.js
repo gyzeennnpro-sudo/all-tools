@@ -211,7 +211,7 @@ export class InstagramPlatform {
     const shortcode = parsed.shortcode || 'media';
     const contentType = parsed.contentType || 'media';
     const outputDir = path.join(destDir, contentType, shortcode);
-    await fs.ensureDir(outputDir);
+    if (!options.remoteOnly) await fs.ensureDir(outputDir);
 
     onProgress({ status: 'Mengambil info media Instagram...', progress: 20 });
 
@@ -246,6 +246,10 @@ export class InstagramPlatform {
       (format) => format && format.url && format.vcodec !== 'none',
     );
 
+    if (options.remoteOnly) {
+      return await this.downloadRemoteOnly(url, parsed, info, entries, outputDir, onProgress);
+    }
+
     await fs.emptyDir(outputDir);
     onProgress({ status: 'Mengunduh media Instagram...', progress: 35 });
 
@@ -254,6 +258,120 @@ export class InstagramPlatform {
     }
 
     return await this.downloadEntriesDirectly(url, parsed, info, entries, outputDir, onProgress);
+  }
+
+  pickRemoteVideoFormat(entry) {
+    const formats = (entry?.formats || []).filter(
+      (format) => format && format.url && format.ext !== 'm4a' && format.vcodec !== 'none',
+    );
+    if (formats.length === 0) return null;
+
+    const isDash = (format) => String(format.format_id || '').startsWith('dash-');
+    const muxed = formats.filter(
+      (format) =>
+        format.vcodec &&
+        format.vcodec !== 'none' &&
+        format.acodec &&
+        format.acodec !== 'none',
+    );
+    const progressive = formats.filter((format) => !isDash(format));
+    const candidates = muxed.length ? muxed : progressive.length ? progressive : formats;
+
+    return candidates.slice().sort((a, b) => {
+      const mp4Diff = Number(b.ext === 'mp4') - Number(a.ext === 'mp4');
+      if (mp4Diff !== 0) return mp4Diff;
+      const sizeDiff =
+        Number(b.filesize || b.filesize_approx || b.tbr || 0) -
+        Number(a.filesize || a.filesize_approx || a.tbr || 0);
+      if (sizeDiff !== 0) return sizeDiff;
+      return (Number(b.height) || 0) - (Number(a.height) || 0);
+    })[0];
+  }
+
+  async downloadRemoteOnly(url, parsed, info, entries, outputDir, onProgress) {
+    const shortcode = parsed.shortcode || 'media';
+    const contentType = parsed.contentType || 'media';
+    const files = [];
+
+    const pushVideo = (entry, filenameBase) => {
+      const format = this.pickRemoteVideoFormat(entry);
+      if (!format?.url) return false;
+      const ext = format.ext && format.ext !== 'm4a' ? format.ext : 'mp4';
+      const size = Number(format.filesize || format.filesize_approx) || 0;
+      files.push({
+        path: path.join(outputDir, `${filenameBase}.${ext}`),
+        type: 'video',
+        ...(size > 0 ? { size } : {}),
+        sourceUrl: format.url,
+      });
+      return true;
+    };
+
+    const pushImage = (imageUrl, filenameBase) => {
+      if (!imageUrl) return false;
+      let ext = 'jpg';
+      try {
+        const pathname = new URL(imageUrl).pathname.toLowerCase();
+        if (pathname.endsWith('.png')) ext = 'png';
+        else if (pathname.endsWith('.webp')) ext = 'webp';
+      } catch {}
+      files.push({
+        path: path.join(outputDir, `${filenameBase}.${ext}`),
+        type: 'image',
+        sourceUrl: imageUrl,
+      });
+      return true;
+    };
+
+    const isSingle = entries.length === 1;
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index];
+      if (!entry) continue;
+      const number = String(index + 1).padStart(2, '0');
+      const filenameBase = isSingle ? shortcode : `${shortcode}_${number}`;
+
+      if (!pushVideo(entry, filenameBase)) {
+        const imageUrl =
+          entry.thumbnail ||
+          entry.thumbnails?.[0]?.url ||
+          entry.thumbnails?.[entry.thumbnails.length - 1]?.url;
+        pushImage(imageUrl, filenameBase);
+      }
+
+      onProgress({
+        status: `Menyiapkan ${index + 1}/${entries.length}`,
+        progress: 35 + ((index + 1) / entries.length) * 55,
+      });
+    }
+
+    if (files.length === 0) {
+      const error = new Error('Gagal mengambil media Instagram. Coba lagi beberapa saat lagi.');
+      error.skipFallback = true;
+      throw error;
+    }
+
+    const metadata = this.buildInstagramMetadata(info, { url, shortcode, contentType });
+    if (!metadata.thumbnail) {
+      metadata.thumbnail =
+        info.thumbnail ||
+        info.thumbnails?.[0]?.url ||
+        entries.find((entry) => entry?.thumbnail)?.thumbnail ||
+        entries.find((entry) => entry?.thumbnails?.length)?.thumbnails?.[0]?.url ||
+        null;
+    }
+
+    onProgress({ status: 'Selesai', progress: 100 });
+
+    return {
+      success: true,
+      platform: this.name,
+      contentType,
+      shortcode,
+      videoId: info.id || shortcode,
+      outputDir,
+      files,
+      metadata,
+    };
   }
 
   async downloadSingleVideo(url, parsed, info, outputDir, onProgress) {
@@ -626,7 +744,8 @@ export class InstagramPlatform {
     }
 
     const outputDir = path.join(destDir, parsed.contentType || 'media', parsed.shortcode || 'unknown');
-    await fs.ensureDir(outputDir);
+    const remoteOnly = Boolean(options.remoteOnly);
+    if (!remoteOnly) await fs.ensureDir(outputDir);
     onProgress({ status: `Menemukan ${mediaInfo.media.length} media`, progress: 50 });
 
     const files = [];
@@ -636,20 +755,30 @@ export class InstagramPlatform {
       const filename = `${parsed.shortcode || 'instagram'}_${i + 1}${ext}`;
       const filePath = path.join(outputDir, filename);
 
-      try {
-        await this.downloadFile(item.url, filePath);
-        const stat = await fs.stat(filePath);
-        files.push({
-          path: filePath,
-          type: item.type === 'video' ? 'video' : 'image',
-          size: stat.size,
-        });
-      } catch (error) {
-        console.error(`Failed to download ${filename}: ${error.message}`);
+      if (remoteOnly) {
+        if (item.url) {
+          files.push({
+            path: filePath,
+            type: item.type === 'video' ? 'video' : 'image',
+            sourceUrl: item.url,
+          });
+        }
+      } else {
+        try {
+          await this.downloadFile(item.url, filePath);
+          const stat = await fs.stat(filePath);
+          files.push({
+            path: filePath,
+            type: item.type === 'video' ? 'video' : 'image',
+            size: stat.size,
+          });
+        } catch (error) {
+          console.error(`Failed to download ${filename}: ${error.message}`);
+        }
       }
 
       onProgress({
-        status: `Mengunduh ${i + 1}/${mediaInfo.media.length}`,
+        status: remoteOnly ? `Menyiapkan ${i + 1}/${mediaInfo.media.length}` : `Mengunduh ${i + 1}/${mediaInfo.media.length}`,
         progress: 60 + ((i + 1) / mediaInfo.media.length * 35),
       });
     }
@@ -662,8 +791,25 @@ export class InstagramPlatform {
       title: `Instagram ${parsed.contentType} ${parsed.shortcode || ''}`.trim(),
       url,
       ...(mediaInfo.metadata || {}),
+      ...(remoteOnly && mediaInfo.media.find((item) => item.thumb)?.thumb
+        ? { thumbnail: mediaInfo.media.find((item) => item.thumb).thumb }
+        : {}),
       downloadedAt: new Date().toISOString(),
     };
+
+    if (remoteOnly) {
+      onProgress({ status: 'Selesai', progress: 100 });
+      return {
+        success: true,
+        platform: this.name,
+        contentType: parsed.contentType,
+        shortcode: parsed.shortcode,
+        outputDir,
+        files,
+        metadata,
+      };
+    }
+
     const metadataPath = path.join(outputDir, 'metadata.json');
     await fs.writeJson(metadataPath, {
       url,

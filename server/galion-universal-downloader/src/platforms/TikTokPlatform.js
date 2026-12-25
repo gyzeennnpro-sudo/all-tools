@@ -113,7 +113,7 @@ export class TikTokPlatform {
   }
 
   async downloadWithTikWM(url, parsed, options = {}) {
-    const { onProgress = () => {}, downloadDir } = options;
+    const { onProgress = () => {}, downloadDir, remoteOnly = false } = options;
     const destDir = path.join(downloadDir || process.cwd(), 'downloads', 'tiktok');
 
     onProgress({ status: 'Fetching video info via TikWM...', progress: 20 });
@@ -138,16 +138,28 @@ export class TikTokPlatform {
     const username = videoData.author?.unique_id || parsed.username || 'unknown';
     const videoId = videoData.id || parsed.videoId || Date.now().toString();
     const outputDir = path.join(destDir, username, videoId);
-    await fs.ensureDir(outputDir);
+    if (!remoteOnly) await fs.ensureDir(outputDir);
 
-    onProgress({ status: 'Downloading video...', progress: 40 });
+    onProgress({ status: remoteOnly ? 'Menyiapkan media...' : 'Downloading video...', progress: 40 });
 
     const files = [];
-    const downloadOptional = async (remoteUrl, filename, type) => {
+    const registerFile = async (remoteUrl, filename, type, size) => {
       const resolvedUrl = resolveMediaUrl(remoteUrl);
       if (!resolvedUrl) return;
+      const destPath = path.join(outputDir, filename);
+
+      if (remoteOnly) {
+        const numericSize = Number(size) || 0;
+        files.push({
+          path: destPath,
+          type,
+          ...(numericSize > 0 ? { size: numericSize } : {}),
+          sourceUrl: resolvedUrl,
+        });
+        return;
+      }
+
       try {
-        const destPath = path.join(outputDir, filename);
         await this.downloadFile(resolvedUrl, destPath);
         const stat = await fs.stat(destPath);
         files.push({ path: destPath, type, size: stat.size });
@@ -156,39 +168,22 @@ export class TikTokPlatform {
       }
     };
 
-    // Download video without watermark
     if (videoData.play) {
-      await downloadOptional(videoData.play, `${videoId}_nowm.mp4`, 'video_no_watermark');
+      await registerFile(videoData.play, `${videoId}_nowm.mp4`, 'video_no_watermark', videoData.size);
     }
-
-    // Download video with watermark (backup)
     if (videoData.wmplay) {
-      await downloadOptional(videoData.wmplay, `${videoId}_wm.mp4`, 'video_watermark');
+      await registerFile(videoData.wmplay, `${videoId}_wm.mp4`, 'video_watermark', videoData.wm_size);
     }
-
-    // Download audio
     if (videoData.music) {
-      await downloadOptional(videoData.music, `${videoId}_audio.mp3`, 'audio');
+      await registerFile(videoData.music, `${videoId}_audio.mp3`, 'audio');
     }
-
-    // Download cover
     if (videoData.cover) {
-      const coverPath = path.join(outputDir, `${videoId}_cover.jpg`);
-      const resolvedCover = resolveMediaUrl(videoData.cover);
-      try {
-        await this.downloadFile(resolvedCover, coverPath);
-        const stat = await fs.stat(coverPath);
-        files.push({ path: coverPath, type: 'cover', size: stat.size });
-      } catch (error) {
-        console.error(`TikTok cover failed: ${error.message}`);
-      }
+      await registerFile(videoData.cover, `${videoId}_cover.jpg`, 'cover');
     }
-
-    // Download static images for TikTok photo/slideshow posts.
     if (Array.isArray(videoData.images)) {
       for (let index = 0; index < videoData.images.length; index++) {
         if (!videoData.images[index]) continue;
-        await downloadOptional(
+        await registerFile(
           videoData.images[index],
           `${videoId}_image_${index + 1}.jpg`,
           `image_${index + 1}`
@@ -225,7 +220,9 @@ export class TikTokPlatform {
     };
 
     const metadataPath = path.join(outputDir, 'metadata.json');
-    await fs.writeJson(metadataPath, metadata, { spaces: 2 });
+    if (!remoteOnly) {
+      await fs.writeJson(metadataPath, metadata, { spaces: 2 });
+    }
 
     onProgress({ status: 'Complete!', progress: 100 });
 
@@ -237,7 +234,7 @@ export class TikTokPlatform {
       outputDir,
       files,
       metadata,
-      metadataPath
+      ...(remoteOnly ? {} : { metadataPath })
     };
   }
 

@@ -1,7 +1,8 @@
 import { useState } from 'react'
+import { proxyMediaUrl } from '../services/downloaderApi'
 
 export default function DownloaderProfile({ author, fallbackName = 'unknown', className = '' }) {
-  const avatar = author?.avatar || ''
+  const avatar = proxyMediaUrl(author?.avatar || '')
   const [failedAvatar, setFailedAvatar] = useState('')
 
   const rawNickname = String(author?.nickname || '').trim()

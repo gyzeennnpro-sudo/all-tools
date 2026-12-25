@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { CloseIcon, ToolCardIcon } from './Icons'
-import { downloadVideo, fileUrl as buildFileUrl } from '../services/downloaderApi'
+import { downloadVideo, mediaFileUrl } from '../services/downloaderApi'
 
 function utf8ToBase64(str) {
   const bytes = new TextEncoder().encode(str)
@@ -75,7 +75,7 @@ export function ToolModal({ tool, onClose }) {
           files.find((file) => file.type === 'video_no_watermark') ||
           files.find((file) => file.type === 'video_watermark') ||
           files.find((file) => file.path?.toLowerCase().endsWith('.mp4'))
-        const downloadUrl = buildFileUrl(videoFile?.path)
+        const downloadUrl = mediaFileUrl(videoFile)
         setResult({
           type: 'preview',
           title: data.result?.metadata?.title || `${tool.name} Siap`,

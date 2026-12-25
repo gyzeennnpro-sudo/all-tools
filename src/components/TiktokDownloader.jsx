@@ -1,28 +1,19 @@
 import { useEffect, useState } from 'react'
-import { downloadVideo } from '../services/downloaderApi'
+import {
+  API_URL,
+  downloadVideo,
+  mediaFileUrl,
+  proxyMediaUrl,
+} from '../services/downloaderApi'
 import gyzenIcon from '../assets/gyzen-icon.png'
 import DownloaderHeader from './DownloaderHeader'
 import DownloaderProfile from './DownloaderProfile'
-
-const API_URL =
-  import.meta.env.VITE_API_URL ||
-  (['localhost', '127.0.0.1'].includes(window.location.hostname)
-    ? 'http://localhost:3000'
-    : '')
 
 function formatCount(value) {
   const number = Number(value) || 0
   if (number >= 1000000) return `${(number / 1000000).toFixed(1)}JT`
   if (number >= 1000) return `${(number / 1000).toFixed(1)}K`
   return String(number)
-}
-
-function fileUrl(path) {
-  if (!path) return null
-  const relative = path
-    .replace(/^downloads[\\/]/, '')
-    .replaceAll('\\', '/')
-  return `${API_URL}/api/files/${relative.split('/').map(encodeURIComponent).join('/')}`
 }
 
 function formatDuration(seconds) {
@@ -159,10 +150,10 @@ export default function TiktokDownloader() {
   const stats = metadata.statistics || {}
   const files = (result?.files || []).map((file) => ({
     ...file,
-    url: fileUrl(file.path),
+    url: mediaFileUrl(file),
   }))
   const cover = files.find((file) => file.type === 'cover')
-  const coverUrl = cover?.url || metadata.thumbnail || null
+  const coverUrl = cover?.url || proxyMediaUrl(metadata.thumbnail) || null
   const imageFiles = files.filter((file) => file.type?.startsWith('image_'))
   const formatFiles = files.filter(
     (file) => file.type?.startsWith('video_') || file.type === 'audio',
@@ -194,8 +185,26 @@ export default function TiktokDownloader() {
 
     try {
       const folder = result?.outputDir || folderFromPath(imageFiles[0]?.path)
-      if (!folder) throw new Error('Folder foto tidak ditemukan.')
-      const response = await fetch(`${API_URL}/api/zip?path=${encodeURIComponent(folder)}`)
+      const remoteFiles = imageFiles
+        .filter((file) => file.sourceUrl)
+        .map((file, index) => ({
+          url: file.sourceUrl,
+          name: fileNameFromPath(file.path, `tiktok-photo-${index + 1}.jpg`),
+        }))
+      const useRemote = remoteFiles.length === imageFiles.length && remoteFiles.length > 0
+
+      let response
+      if (useRemote) {
+        response = await fetch(`${API_URL}/api/zip`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files: remoteFiles, name: 'tiktok' }),
+        })
+      } else {
+        if (!folder) throw new Error('Folder foto tidak ditemukan.')
+        response = await fetch(`${API_URL}/api/zip?path=${encodeURIComponent(folder)}`)
+      }
+
       if (!response.ok) {
         let message = 'Gagal membuat file ZIP.'
         try {
@@ -205,7 +214,7 @@ export default function TiktokDownloader() {
         throw new Error(message)
       }
       const blob = await response.blob()
-      const zipName = `${folder.split('/').filter(Boolean).pop() || 'tiktok'}.zip`
+      const zipName = `${folder?.split('/').filter(Boolean).pop() || 'tiktok'}.zip`
       saveBlob(blob, zipName)
     } catch (requestError) {
       setError(requestError.message || 'Gagal membuat file ZIP.')

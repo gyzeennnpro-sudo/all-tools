@@ -1,13 +1,15 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "node scripts/fetch-binaries.mjs && vite build",
   "functions": {
-    "api/[...path].js": {
+    "api/index.js": {
       "memory": 2048,
-      "maxDuration": 60,
+      "maxDuration": 300,
       "includeFiles": "bin/**"
     }
   },
   "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api" },
     { "source": "/tiktok-downloader", "destination": "/" },
     { "source": "/youtube-downloader", "destination": "/" },
     { "source": "/instagram-downloader", "destination": "/" }

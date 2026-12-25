@@ -1,18 +1,16 @@
 import { useEffect, useState } from 'react'
 import {
+  API_URL,
   downloadVideo,
   downloadYouTubeFormat,
+  fileUrl,
   getYouTubeFormats,
+  mediaFileUrl,
+  proxyMediaUrl,
 } from '../services/downloaderApi'
 import gyzenIcon from '../assets/gyzen-icon.png'
 import DownloaderHeader from './DownloaderHeader'
 import DownloaderProfile from './DownloaderProfile'
-
-const API_URL =
-  import.meta.env.VITE_API_URL ||
-  (['localhost', '127.0.0.1'].includes(window.location.hostname)
-    ? 'http://localhost:3000'
-    : '')
 
 const platforms = {
   youtube: {
@@ -31,13 +29,6 @@ const platforms = {
     error: 'Masukkan URL Instagram yang diawali http:// atau https://',
     host: ['instagram.com', 'www.instagram.com'],
   },
-}
-
-function fileUrl(path) {
-  if (!path) return null
-  if (/^https?:\/\//i.test(path)) return path
-  const relative = path.replace(/^downloads[\\/]/, '').replaceAll('\\', '/')
-  return `${API_URL}/api/files/${relative.split('/').map(encodeURIComponent).join('/')}`
 }
 
 function formatBytes(bytes) {
@@ -154,7 +145,8 @@ export default function PlatformDownloader({ platform }) {
         url: fileUrl(relative),
       }
     }
-    return { ...file, url: fileUrl(file.path || file.filePath || file.filename) }
+    const rawPath = file.path || file.filePath || file.filename
+    return { ...file, path: rawPath, url: mediaFileUrl({ ...file, path: rawPath }) }
   })
   const downloadable = files.filter((file) => file.url && (
     file.type?.startsWith('video') ||
@@ -171,7 +163,7 @@ export default function PlatformDownloader({ platform }) {
     && imageFiles.length + videoFiles.length > 1
   const selectedNonImage = nonImageFiles.find((file) => file.path === selectedPath) || nonImageFiles[0]
   const cover = files.find((file) => file.type === 'cover' || file.type === 'thumbnail')
-  const coverUrl = cover?.url || (/^https?:\/\//i.test(metadata.thumbnail || '') ? metadata.thumbnail : null)
+  const coverUrl = cover?.url || proxyMediaUrl(metadata.thumbnail || '')
   const title = metadata.title || metadata.caption || metadata.description || config.title
   const caption = metadata.caption || metadata.description || ''
   const isAudio = selected?.type === 'audio'
@@ -204,11 +196,8 @@ export default function PlatformDownloader({ platform }) {
     setDownloading(true)
     setDownloadingKey(key)
     try {
-      const data = await downloadYouTubeFormat(analyzedUrl || url.trim(), formatId, kind, container, hasAudio)
-      const response = await fetch(fileUrl(data.path))
-      if (!response.ok) throw new Error('File hasil download belum tersedia.')
-      const blob = await response.blob()
-      saveBlob(blob, data.name || 'youtube-download')
+      const { blob, name } = await downloadYouTubeFormat(analyzedUrl || url.trim(), formatId, kind, container, hasAudio)
+      saveBlob(blob, name || 'youtube-download')
     } catch (requestError) {
       setError(requestError.message || 'Gagal mengunduh format YouTube.')
     } finally {
@@ -239,8 +228,26 @@ export default function PlatformDownloader({ platform }) {
     setZipping(true)
     try {
       const folder = result?.outputDir || folderFromPath(imageFiles[0]?.path)
-      if (!folder) throw new Error('Folder foto tidak ditemukan.')
-      const response = await fetch(`${API_URL}/api/zip?path=${encodeURIComponent(folder)}`)
+      const remoteFiles = imageFiles
+        .filter((file) => file.sourceUrl)
+        .map((file, index) => ({
+          url: file.sourceUrl,
+          name: fileNameFromPath(file.path, `instagram-slide-${index + 1}.jpg`),
+        }))
+      const useRemote = remoteFiles.length === imageFiles.length && remoteFiles.length > 0
+
+      let response
+      if (useRemote) {
+        response = await fetch(`${API_URL}/api/zip`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files: remoteFiles, name: 'instagram' }),
+        })
+      } else {
+        if (!folder) throw new Error('Folder foto tidak ditemukan.')
+        response = await fetch(`${API_URL}/api/zip?path=${encodeURIComponent(folder)}`)
+      }
+
       if (!response.ok) {
         let message = 'Gagal membuat file ZIP.'
         try {
@@ -250,7 +257,7 @@ export default function PlatformDownloader({ platform }) {
         throw new Error(message)
       }
       const blob = await response.blob()
-      const zipName = `${folder.split('/').filter(Boolean).pop() || 'instagram'}.zip`
+      const zipName = `${folder?.split('/').filter(Boolean).pop() || 'instagram'}.zip`
       saveBlob(blob, zipName)
     } catch (requestError) {
       setError(requestError.message || 'Gagal membuat file ZIP.')

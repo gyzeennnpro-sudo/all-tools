@@ -25,6 +25,115 @@ const SUPPORTED_PLATFORMS = ['tiktok', 'instagram', 'youtube']
 const MULTIPART_THRESHOLD = 8 * 1024 * 1024
 const MAX_BLOB_FILE_SIZE = 500 * 1024 * 1024
 
+const MEDIA_HOST_SUFFIXES = [
+  'tiktokcdn.com',
+  'tiktokcdn-us.com',
+  'tiktokcdn-eu.com',
+  'tiktokv.com',
+  'tiktokv.us',
+  'tikwm.com',
+  'ibytedtos.com',
+  'byteoversea.com',
+  'muscdn.com',
+  'tiktok.com',
+  'cdninstagram.com',
+  'fbcdn.net',
+  'instagram.com',
+  'googlevideo.com',
+  'ytimg.com',
+  'ggpht.com',
+  'googleusercontent.com',
+  'youtube.com',
+]
+
+const MIME_TYPES = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.zip': 'application/zip',
+}
+
+function isAllowedMediaUrl(value) {
+  try {
+    const parsed = new URL(value)
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false
+    const host = parsed.hostname.toLowerCase()
+    return MEDIA_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))
+  } catch {
+    return false
+  }
+}
+
+function guessContentType(filePath, fallback = 'application/octet-stream') {
+  const ext = path.extname(String(filePath || '')).toLowerCase()
+  return MIME_TYPES[ext] || fallback
+}
+
+function buildUpstreamHeaders(targetUrl, extra = {}) {
+  const headers = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Accept: '*/*',
+    ...extra,
+  }
+  const host = String(targetUrl || '').toLowerCase()
+  if (!headers.Referer) {
+    if (host.includes('instagram') || host.includes('cdninstagram') || host.includes('fbcdn')) {
+      headers.Referer = 'https://www.instagram.com/'
+    } else if (host.includes('tiktok') || host.includes('tikwm') || host.includes('ibytedtos') || host.includes('byteoversea')) {
+      headers.Referer = 'https://www.tiktok.com/'
+    } else if (host.includes('youtube') || host.includes('googlevideo') || host.includes('ytimg')) {
+      headers.Referer = 'https://www.youtube.com/'
+    }
+  }
+  return headers
+}
+
+async function fetchAllowedMedia(targetUrl, options = {}) {
+  const { method = 'GET', headers = {}, signal } = options
+  let currentUrl = targetUrl
+  for (let hop = 0; hop < 6; hop += 1) {
+    if (!isAllowedMediaUrl(currentUrl)) {
+      const error = new Error('URL media tidak diizinkan')
+      error.status = 403
+      throw error
+    }
+    const response = await fetch(currentUrl, {
+      method,
+      headers: buildUpstreamHeaders(currentUrl, headers),
+      redirect: 'manual',
+      signal,
+    })
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get('location')
+      try {
+        await response.body?.cancel()
+      } catch {}
+      if (!location) return { response, finalUrl: currentUrl }
+      currentUrl = new URL(location, currentUrl).href
+      continue
+    }
+    return { response, finalUrl: currentUrl }
+  }
+  const error = new Error('Terlalu banyak redirect media')
+  error.status = 502
+  throw error
+}
+
 function isValidHttpUrl(value) {
   try {
     const url = new URL(value)
@@ -388,10 +497,16 @@ export async function createGateway() {
     if (!blobConfigured) return stripInternalPaths(normalized)
 
     const runId = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
-    const uploadedFiles = []
+    const files = []
+    let uploadedLocal = false
 
     for (const file of normalized.files || []) {
-      const absolutePath = file._absolutePath || path.resolve(downloadsDir, file.path)
+      const { _absolutePath, ...rest } = file
+      if (rest.sourceUrl) {
+        files.push(rest)
+        continue
+      }
+      const absolutePath = _absolutePath || path.resolve(downloadsDir, rest.path)
       let stat
       try {
         stat = await fs.stat(absolutePath)
@@ -402,20 +517,17 @@ export async function createGateway() {
       if (stat.size > MAX_BLOB_FILE_SIZE) {
         throw new Error('Ukuran file melebihi batas penyimpanan Vercel Blob (500 MB).')
       }
-      await uploadFileToBlob(`${runId}/${file.path}`, absolutePath, stat)
-      const { _absolutePath, ...rest } = file
-      uploadedFiles.push({ ...rest, path: `${runId}/${file.path}` })
+      await uploadFileToBlob(`${runId}/${rest.path}`, absolutePath, stat)
+      uploadedLocal = true
+      files.push({ ...rest, path: `${runId}/${rest.path}` })
       await fs.remove(absolutePath).catch(() => {})
     }
 
     const base = stripInternalPaths(normalized)
-    if (!uploadedFiles.length) {
-      return { ...base, files: [] }
-    }
     return {
       ...base,
-      ...(base.outputDir ? { outputDir: `${runId}/${base.outputDir}` } : {}),
-      files: uploadedFiles,
+      ...(uploadedLocal && base.outputDir ? { outputDir: `${runId}/${base.outputDir}` } : {}),
+      files,
     }
   }
 
@@ -490,7 +602,98 @@ export async function createGateway() {
     }
   }
 
+  async function handleMedia(req, res, next) {
+    try {
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url : ''
+      if (!rawUrl) return res.status(400).json({ error: 'Parameter url wajib diisi' })
+      if (!isAllowedMediaUrl(rawUrl)) {
+        return res.status(403).json({ error: 'URL media tidak diizinkan' })
+      }
+
+      const name = typeof req.query.name === 'string' ? req.query.name : ''
+      const controller = new AbortController()
+      res.on('close', () => {
+        if (!res.writableEnded) controller.abort()
+      })
+
+      const extraHeaders = {}
+      if (req.headers.range) extraHeaders.Range = req.headers.range
+      const isHead = req.method === 'HEAD'
+      const { response: upstream } = await fetchAllowedMedia(rawUrl, {
+        method: 'GET',
+        headers: extraHeaders,
+        signal: controller.signal,
+      })
+
+      if (upstream.status === 416) {
+        const contentRange = upstream.headers.get('content-range')
+        try {
+          await upstream.body?.cancel()
+        } catch {}
+        if (contentRange) res.setHeader('Content-Range', contentRange)
+        return res.status(416).end()
+      }
+
+      if (!upstream.ok && upstream.status !== 206) {
+        try {
+          await upstream.body?.cancel()
+        } catch {}
+        return res
+          .status(upstream.status === 404 ? 404 : 502)
+          .json({ error: `Gagal mengambil media (HTTP ${upstream.status})` })
+      }
+
+      const upstreamType = upstream.headers.get('content-type') || ''
+      const guessedType = guessContentType(name || new URL(rawUrl).pathname)
+      const contentType =
+        upstreamType && !/octet-stream|text\/plain/i.test(upstreamType)
+          ? upstreamType
+          : guessedType
+
+      res.status(upstream.status === 206 ? 206 : 200)
+      res.setHeader('Content-Type', contentType)
+      res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes')
+      res.setHeader('Cache-Control', 'public, max-age=300')
+      const contentLength = upstream.headers.get('content-length')
+      if (contentLength) res.setHeader('Content-Length', contentLength)
+      const contentRange = upstream.headers.get('content-range')
+      if (contentRange) res.setHeader('Content-Range', contentRange)
+      if (name) {
+        const safeName =
+          path.posix.basename(String(name).replaceAll('\\', '/')).replace(/[\r\n"\\]/g, '_') ||
+          'download'
+        const asciiName = safeName.replace(/[^\x20-\x7E]/g, '_')
+        res.setHeader(
+          'Content-Disposition',
+          `inline; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+        )
+      }
+
+      if (isHead || !upstream.body) {
+        try {
+          await upstream.body?.cancel()
+        } catch {}
+        return res.end()
+      }
+
+      const stream = Readable.fromWeb(upstream.body)
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(502).json({ error: 'Gagal membaca media' })
+        else res.destroy()
+      })
+      stream.pipe(res)
+    } catch (error) {
+      if (res.headersSent) {
+        res.destroy()
+        return
+      }
+      if (error?.name === 'AbortError') return res.status(499).end()
+      next(error)
+    }
+  }
+
   app.get('/api/files/*splat', handleFiles)
+  app.get('/api/media', handleMedia)
 
   app.use(
     '/api',
@@ -576,6 +779,7 @@ export async function createGateway() {
         req.body?.options && typeof req.body.options === 'object' ? req.body.options : {}
       const result = await platformManager.download(url, {
         ...clientOptions,
+        remoteOnly: true,
         downloadDir: galionHomeDir,
         onProgress: (progress = {}) => {
           pushProgress({
@@ -705,8 +909,13 @@ export async function createGateway() {
       return res.status(400).json({ error: 'Permintaan download tidak valid' })
     }
 
+    const runId = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
+    const outputDir = path.join(downloadsDir, 'youtube', runId)
+    const cleanup = () => {
+      fs.remove(outputDir).catch(() => {})
+    }
+
     try {
-      const outputDir = path.join(downloadsDir, 'youtube')
       await fs.ensureDir(outputDir)
       const marker = YTDLP_FILE_MARKER
       const args = [
@@ -734,6 +943,7 @@ export async function createGateway() {
 
       const run = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs: 10 * 60 * 1000 })
       if (run.code !== 0) {
+        cleanup()
         return res.status(502).json({
           error: formatYtDlpError(run, 'Gagal mengunduh YouTube'),
         })
@@ -773,42 +983,127 @@ export async function createGateway() {
       }
 
       if (!finalPath || !(await fs.pathExists(finalPath))) {
+        cleanup()
         return res.status(502).json({ error: 'File hasil download tidak ditemukan' })
       }
 
       const finalExt = path.extname(finalPath).toLowerCase()
       if (kind === 'video' && ['.mp3', '.m4a', '.aac', '.wav', '.ogg', '.opus', '.flac'].includes(finalExt)) {
+        cleanup()
         return res.status(502).json({
           error: 'Format video yang dipilih tidak tersedia. Coba format lain.',
         })
       }
       if (kind === 'audio' && ['.mp4', '.webm', '.mkv', '.mov'].includes(finalExt)) {
+        cleanup()
         return res.status(502).json({
           error: 'Format audio yang dipilih tidak tersedia. Coba format lain.',
         })
       }
 
-      const relativePath = path.relative(downloadsDir, finalPath).split(path.sep).join('/')
       const name = path.basename(finalPath)
+      const fileStat = await fs.stat(finalPath)
+      const asciiName =
+        name.replace(/[^\x20-\x7E]/g, '_').replace(/["\\\r\n]/g, '_') ||
+        `youtube-${kind}${finalExt}`
+      res.status(200)
+      res.setHeader('Content-Type', guessContentType(finalPath, 'application/octet-stream'))
+      res.setHeader('Content-Length', String(fileStat.size))
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      )
+      res.setHeader('X-Download-Name', encodeURIComponent(name))
+      res.setHeader('Cache-Control', 'no-store')
+      res.on('close', cleanup)
 
-      if (blobConfigured) {
-        const fileStat = await fs.stat(finalPath)
-        if (fileStat.size > MAX_BLOB_FILE_SIZE) {
-          return res.status(502).json({
-            error: 'Ukuran file melebihi batas penyimpanan Vercel Blob (500 MB).',
-          })
-        }
-        const runId = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
-        await uploadFileToBlob(`${runId}/${relativePath}`, finalPath, fileStat)
-        await fs.remove(finalPath).catch(() => {})
-        return res.json({ path: `${runId}/${relativePath}`, name })
-      }
-
-      res.json({ path: relativePath, name })
+      const stream = fs.createReadStream(finalPath)
+      stream.on('error', () => {
+        cleanup()
+        if (!res.headersSent) res.status(502).json({ error: 'Gagal membaca file hasil download' })
+        else res.destroy()
+      })
+      stream.pipe(res)
     } catch (error) {
+      cleanup()
       res.status(error.status || 502).json({
         error: error.message || 'Gagal mengunduh YouTube',
       })
+    }
+  })
+
+  app.post('/api/zip', async (req, res) => {
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : []
+    if (!rawFiles.length) {
+      return res.status(400).json({ error: 'Daftar file tidak valid' })
+    }
+    if (rawFiles.length > 100) {
+      return res.status(400).json({ error: 'Terlalu banyak file untuk dibuat ZIP' })
+    }
+
+    const entries = []
+    for (const [index, item] of rawFiles.entries()) {
+      const rawUrl = typeof item === 'string' ? item : item?.url
+      if (!isAllowedMediaUrl(rawUrl)) {
+        return res.status(403).json({ error: 'URL media tidak diizinkan' })
+      }
+      const rawName = typeof item === 'object' && item?.name ? String(item.name) : ''
+      let safeName = path.posix.basename(rawName.replaceAll('\\', '/').trim())
+      safeName = safeName.replace(/[\x00-\x1f\x7f]/g, '').replace(/^\.+/, '')
+      if (!safeName) safeName = `file-${index + 1}`
+      entries.push({ url: rawUrl, name: safeName })
+    }
+
+    const requestedName = typeof req.body?.name === 'string' ? req.body.name : 'download.zip'
+    let zipName = path.posix
+      .basename(requestedName.replaceAll('\\', '/'))
+      .replace(/[\r\n"]/g, '_')
+      .trim()
+    if (!zipName) zipName = 'download.zip'
+    if (!/\.zip$/i.test(zipName)) zipName = `${zipName}.zip`
+
+    setZipHeaders(res, zipName)
+    const archive = archiver('zip', { zlib: { level: 9 } })
+    let failed = false
+    archive.on('error', (error) => {
+      console.error('Archive error:', error)
+      failed = true
+      if (!res.headersSent) res.status(500).json({ error: 'Gagal membuat ZIP' })
+      else res.destroy()
+    })
+    archive.on('warning', (error) => {
+      console.warn('Archive warning:', error?.message || error)
+    })
+    archive.pipe(res)
+
+    try {
+      for (const entry of entries) {
+        if (failed) break
+        const { response: upstream } = await fetchAllowedMedia(entry.url)
+        if (!upstream.ok || !upstream.body) {
+          try {
+            await upstream.body?.cancel()
+          } catch {}
+          throw new Error(`Gagal mengambil ${entry.name} (HTTP ${upstream.status})`)
+        }
+        archive.append(Readable.fromWeb(upstream.body), { name: entry.name })
+      }
+      if (!failed) {
+        await archive.finalize()
+        await new Promise((resolve) => {
+          if (res.writableFinished) return resolve()
+          res.once('finish', resolve)
+          res.once('close', resolve)
+        })
+      }
+    } catch (error) {
+      console.error('Archive remote error:', error)
+      if (!failed) {
+        failed = true
+        if (typeof archive.abort === 'function') archive.abort()
+      }
+      if (!res.headersSent) res.status(502).json({ error: 'Gagal membuat file ZIP' })
+      else res.destroy()
     }
   })
 
