@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -713,6 +714,68 @@ export async function createGateway() {
       storage: blobConfigured ? 'vercel-blob' : 'local',
       downloads: { total: 0, successful: 0, failed: 0 },
       configuredKeys: [],
+    })
+  })
+
+  app.get('/api/youtube/diag', async (req, res) => {
+    if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
+    const url = 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
+    const baseArgs = ['--dump-json', '--no-playlist', '--no-warnings', '--', url]
+    const nodeRuntime = `node:${process.execPath}`
+    const ladder = 'youtube:player_client=default,tv_downgraded,web_embedded,mweb,android_vr'
+    const tests = [
+      { name: 'baseline', extra: [] },
+      { name: 'nodejs', extra: ['--js-runtimes', nodeRuntime] },
+      { name: 'nodejs-path', extra: ['--js-runtimes', 'node'] },
+      { name: 'nodejs-ladder', extra: ['--js-runtimes', nodeRuntime, '--extractor-args', ladder] },
+      { name: 'ladder-nonode', extra: ['--extractor-args', ladder] },
+      ...['default', 'android_vr', 'android', 'ios', 'web_embedded', 'web_safari', 'mweb', 'tv', 'tv_simply', 'tv_downgraded', 'tv_samsung', 'web', 'visionos'].map((client) => ({
+        name: `nodejs-${client}`,
+        extra: ['--js-runtimes', nodeRuntime, '--extractor-args', `youtube:player_client=${client}`],
+      })),
+      { name: 'nojs-android_vr', extra: ['--extractor-args', 'youtube:player_client=android_vr'] },
+    ]
+    const results = await Promise.all(
+      tests.map(async (test) => {
+        const started = Date.now()
+        const run = await runYtDlp(resolveYtDlpPath(), [...test.extra, ...baseArgs], { timeoutMs: 25000 })
+        let summary = null
+        if (run.code === 0) {
+          try {
+            const info = JSON.parse(run.stdout)
+            const format = info.formats?.[0] || {}
+            summary = {
+              title: info.title,
+              formats: info.formats?.length,
+              firstFormat: `${format.format_id}:${format.ext}:${format.height || ''}:${format.vcodec || ''}:${format.acodec || ''}`,
+            }
+          } catch {
+            summary = { parseError: true, length: run.stdout.length }
+          }
+        }
+        return {
+          name: test.name,
+          code: run.code,
+          ms: Date.now() - started,
+          errors: (run.errorMessages || []).slice(-3).map((line) => line.slice(0, 240)),
+          summary,
+        }
+      }),
+    )
+    const time = await new Promise((resolve) => {
+      const child = spawn(process.execPath, ['--version'], { windowsHide: true })
+      let out = ''
+      child.stdout.on('data', (chunk) => (out += chunk.toString()))
+      child.on('close', () => resolve(out.trim()))
+      child.on('error', () => resolve('error'))
+    })
+    res.json({
+      platform: process.platform,
+      node: process.version,
+      execPath: process.execPath,
+      nodeVersion: time,
+      ytdlp: resolveYtDlpPath(),
+      results,
     })
   })
 
