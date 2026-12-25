@@ -975,13 +975,40 @@ export async function createGateway() {
     if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
     const runtimeArgs = getYouTubeRuntimeArgs()
     const proxyUrl = await ensureYouTubeProxy()
+    const pickTrace = (raw) => {
+      const out = {}
+      for (const line of String(raw || '').split(/\r?\n/)) {
+        const idx = line.indexOf('=')
+        if (idx > 0) {
+          const key = line.slice(0, idx)
+          if (['ip', 'loc', 'colo', 'warp'].includes(key)) out[key] = line.slice(idx + 1)
+        }
+      }
+      if (!Object.keys(out).length) out.raw = String(raw || '').slice(0, 200)
+      return out
+    }
+    const results = {}
+    results.traceDirect = await fetch('https://www.cloudflare.com/cdn-cgi/trace', {
+      signal: AbortSignal.timeout(10000),
+    })
+      .then((r) => r.text())
+      .then(pickTrace)
+      .catch((error) => ({ error: error.message }))
+    if (proxyUrl) {
+      const port = Number(new URL(proxyUrl).port)
+      results.traceProxy = await socks5HttpsGet(port, 'www.cloudflare.com', '/cdn-cgi/trace', 15000)
+        .then(pickTrace)
+        .catch((error) => ({ error: error.message }))
+    }
+
     const clients = 'ios_producer,web_embedded,mweb'
-    const run = async ({ url, clientArgs = ['--extractor-args', `youtube:player_client=${clients}`], useProxy = false, verbose = false, timeoutMs = 40000 }) => {
+    const run = async ({ url, useProxy = false, client = clients, timeoutMs = 30000 }) => {
       const args = [
         ...runtimeArgs,
         ...(useProxy && proxyUrl ? ['--proxy', proxyUrl] : []),
-        ...(verbose ? ['-v'] : ['--no-warnings']),
-        ...clientArgs,
+        '--no-warnings',
+        '--extractor-args',
+        `youtube:player_client=${client}`,
         '--dump-json',
         '--no-playlist',
         '--',
@@ -993,49 +1020,33 @@ export async function createGateway() {
       if (out.code === 0) {
         try {
           const info = JSON.parse(out.stdout)
-          return {
-            ok: true,
-            ms,
-            title: info.title,
-            formats: (info.formats || []).length,
-            heights: [...new Set((info.formats || []).map((f) => f.height).filter(Boolean))].sort((a, b) => b - a),
-          }
+          return { ok: true, ms, title: info.title, formats: (info.formats || []).length }
         } catch {
           return { ok: false, ms, error: 'parse' }
         }
       }
-      const lines = (out.errorMessages || []).filter((line) =>
-        /JavaScript|jsc|runtime|nsig|player|PO Token|ERROR|challenge|Sign in|n challenge|EJS|ejs|node/i.test(line),
-      )
-      return {
-        ok: false,
-        ms,
-        errCount: (out.errorMessages || []).length,
-        relevant: lines.slice(-14).map((line) => line.slice(0, 260)),
-      }
+      const err = (out.errorMessages || []).find((line) => line.includes('ERROR')) || (out.errorMessages || [])[0] || ''
+      return { ok: false, ms, error: err.slice(0, 100) }
     }
 
-    const results = {}
-    results.zooVerboseDirect = await run({
-      url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
-      verbose: true,
-    })
-    results.zooVerboseProxy = await run({
-      url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+    const videos = {
+      zoo: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+      rick: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      gangnam: 'https://www.youtube.com/watch?v=9bZkp7q19f0',
+      despacito: 'https://www.youtube.com/watch?v=kJQP7kiw5Fk',
+    }
+    results.cases = {}
+    for (const [name, url] of Object.entries(videos)) {
+      results.cases[name] = {
+        direct: await run({ url }),
+        proxy: name === 'zoo' || name === 'rick' ? await run({ url, useProxy: true }) : undefined,
+      }
+    }
+    results.cases.zooProxyWebEmbedded = await run({
+      url: videos.zoo,
       useProxy: true,
-      verbose: true,
+      client: 'web_embedded',
     })
-    results.zooWebEmbeddedDirect = await run({
-      url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
-      clientArgs: ['--extractor-args', 'youtube:player_client=web_embedded'],
-    })
-    results.zooWebEmbeddedProxy = await run({
-      url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
-      clientArgs: ['--extractor-args', 'youtube:player_client=web_embedded'],
-      useProxy: true,
-    })
-    results.gangnamDirect = await run({ url: 'https://www.youtube.com/watch?v=9bZkp7q19f0' })
-    results.despacitoDirect = await run({ url: 'https://www.youtube.com/watch?v=kJQP7kiw5Fk' })
 
     res.json({ proxyUrl, runtimeArgs, results })
   })
