@@ -396,11 +396,17 @@ async function startUsqueProxy(binaryPath) {
   const child = spawn(
     executable,
     ['socks', '--http2', '-b', '127.0.0.1', '-p', String(port), '-c', configPath],
-    { windowsHide: true, stdio: 'ignore' },
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
   )
   let spawnError = ''
   child.once('error', (error) => {
     spawnError = error.message
+  })
+  child.stderr.on('data', (chunk) => {
+    const text = chunk.toString()
+    if (text.includes('ERROR') || text.includes('panic')) {
+      console.error('[usque]', text.trim())
+    }
   })
 
   const ready = await waitForLocalPort(port, 10000, () => child.exitCode === null && !spawnError)
@@ -470,19 +476,28 @@ async function runYouTubeYtDlp(extraArgs, options = {}) {
       timeoutMs: Math.max(1000, deadline - Date.now()),
     })
     if (proxyRun.code === 0 || proxyRun.timedOut) return proxyRun
-    if (usqueProcess) {
-      try {
-        usqueProcess.kill('SIGKILL')
-      } catch {}
+    if (proxyRun.errorMessages?.some((m) => m.includes('Sign in to confirm') || m.includes('bot'))) {
+      if (usqueProcess) {
+        try {
+          usqueProcess.kill('SIGKILL')
+        } catch {}
+      }
+      usqueProcess = null
+      usqueProxyUrl = null
+      usqueProxyPromise = null
+      const freshProxy = await ensureYouTubeProxy()
+      if (freshProxy) {
+        const freshRun = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs, freshProxy), {
+          timeoutMs: Math.max(1000, deadline - Date.now()),
+        })
+        if (freshRun.code === 0 || freshRun.timedOut) return freshRun
+      }
     }
-    usqueProcess = null
-    usqueProxyUrl = null
-    usqueProxyPromise = null
   }
 
   const remaining = deadline - Date.now()
   if (remaining < 1000) {
-    return proxyRun || { code: -1, files: [], errorMessages: ['Waktu habis'] }
+    return { code: -1, files: [], errorMessages: ['Waktu habis'] }
   }
 
   return runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs), {
