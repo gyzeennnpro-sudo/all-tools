@@ -4,7 +4,6 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
-import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import cors from 'cors'
@@ -450,61 +449,33 @@ function getYouTubeRuntimeArgs() {
   return []
 }
 
-function socks5HttpsGet(proxyPort, host, urlPath, timeoutMs = 10000) {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect({ host: '127.0.0.1', port: proxyPort })
-    let phase = 'greeting'
-    let settled = false
-    const finish = (error, value) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      try {
-        socket.destroy()
-      } catch {}
-      if (error) reject(error)
-      else resolve(value)
-    }
-    const timer = setTimeout(() => finish(new Error('SOCKS request timeout')), timeoutMs)
-    socket.on('error', (error) => finish(error))
-    socket.on('connect', () => {
-      socket.write(Buffer.from([5, 1, 0]))
-    })
-    socket.on('data', (chunk) => {
-      if (phase === 'greeting') {
-        if (chunk.length < 2 || chunk[0] !== 5 || chunk[1] !== 0) {
-          return finish(new Error('SOCKS greeting gagal'))
-        }
-        phase = 'connect'
-        const hostBuffer = Buffer.from(host)
-        const portBuffer = Buffer.alloc(2)
-        portBuffer.writeUInt16BE(443, 0)
-        socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, hostBuffer.length]), hostBuffer, portBuffer]))
-        return
-      }
-      if (phase === 'connect') {
-        if (chunk.length < 2 || chunk[0] !== 5 || chunk[1] !== 0) {
-          return finish(new Error(`SOCKS connect gagal (${chunk[1]})`))
-        }
-        phase = 'tls'
-        socket.removeAllListeners('data')
-        const tlsSocket = tls.connect({ socket, servername: host })
-        let response = ''
-        tlsSocket.on('error', (error) => finish(error))
-        tlsSocket.on('secureConnect', () => {
-          tlsSocket.write(
-            `GET ${urlPath} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\nUser-Agent: Mozilla/5.0\r\n\r\n`,
-          )
-        })
-        tlsSocket.on('data', (data) => {
-          response += data.toString()
-        })
-        tlsSocket.on('end', () => {
-          const body = response.split('\r\n\r\n').slice(1).join('\r\n\r\n') || response
-          finish(null, body.trim())
-        })
-      }
-    })
+const YOUTUBE_CLIENT_ARGS = [
+  '--extractor-args',
+  'youtube:player_client=ios_producer,web_embedded,mweb',
+]
+
+function buildYouTubeYtDlpArgs(extraArgs, proxyUrl) {
+  const args = [...getYouTubeRuntimeArgs(), ...YOUTUBE_CLIENT_ARGS]
+  if (proxyUrl) args.push('--proxy', proxyUrl)
+  return [...args, ...extraArgs]
+}
+
+async function runYouTubeYtDlp(extraArgs, options = {}) {
+  const { timeoutMs = 120 * 1000 } = options
+  const deadline = Date.now() + timeoutMs
+
+  const direct = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs), {
+    timeoutMs: Math.max(1000, deadline - Date.now()),
+  })
+  if (direct.code === 0 || direct.timedOut) return direct
+
+  const proxyUrl = await ensureYouTubeProxy()
+  if (!proxyUrl) return direct
+  const remaining = deadline - Date.now()
+  if (remaining < 5000) return direct
+
+  return runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs, proxyUrl), {
+    timeoutMs: remaining,
   })
 }
 
@@ -971,85 +942,99 @@ export async function createGateway() {
     })
   })
 
-  app.get('/api/youtube/diag', async (req, res) => {
-    if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
-    const runtimeArgs = getYouTubeRuntimeArgs()
-    const proxyUrl = await ensureYouTubeProxy()
-    const pickTrace = (raw) => {
-      const out = {}
-      for (const line of String(raw || '').split(/\r?\n/)) {
-        const idx = line.indexOf('=')
-        if (idx > 0) {
-          const key = line.slice(0, idx)
-          if (['ip', 'loc', 'colo', 'warp'].includes(key)) out[key] = line.slice(idx + 1)
-        }
-      }
-      if (!Object.keys(out).length) out.raw = String(raw || '').slice(0, 200)
-      return out
-    }
-    const results = {}
-    results.traceDirect = await fetch('https://www.cloudflare.com/cdn-cgi/trace', {
-      signal: AbortSignal.timeout(10000),
-    })
-      .then((r) => r.text())
-      .then(pickTrace)
-      .catch((error) => ({ error: error.message }))
-    if (proxyUrl) {
-      const port = Number(new URL(proxyUrl).port)
-      results.traceProxy = await socks5HttpsGet(port, 'www.cloudflare.com', '/cdn-cgi/trace', 15000)
-        .then(pickTrace)
-        .catch((error) => ({ error: error.message }))
-    }
-
-    const clients = 'ios_producer,web_embedded,mweb'
-    const run = async ({ url, useProxy = false, client = clients, timeoutMs = 30000 }) => {
-      const args = [
-        ...runtimeArgs,
-        ...(useProxy && proxyUrl ? ['--proxy', proxyUrl] : []),
-        '--no-warnings',
-        '--extractor-args',
-        `youtube:player_client=${client}`,
-        '--dump-json',
-        '--no-playlist',
-        '--',
-        url,
-      ]
-      const started = Date.now()
-      const out = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs })
-      const ms = Date.now() - started
-      if (out.code === 0) {
-        try {
-          const info = JSON.parse(out.stdout)
-          return { ok: true, ms, title: info.title, formats: (info.formats || []).length }
-        } catch {
-          return { ok: false, ms, error: 'parse' }
-        }
-      }
-      const err = (out.errorMessages || []).find((line) => line.includes('ERROR')) || (out.errorMessages || [])[0] || ''
-      return { ok: false, ms, error: err.slice(0, 100) }
-    }
-
-    const videos = {
-      zoo: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
-      rick: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-      gangnam: 'https://www.youtube.com/watch?v=9bZkp7q19f0',
-      despacito: 'https://www.youtube.com/watch?v=kJQP7kiw5Fk',
-    }
-    results.cases = {}
-    for (const [name, url] of Object.entries(videos)) {
-      results.cases[name] = {
-        direct: await run({ url }),
-        proxy: name === 'zoo' || name === 'rick' ? await run({ url, useProxy: true }) : undefined,
-      }
-    }
-    results.cases.zooProxyWebEmbedded = await run({
-      url: videos.zoo,
-      useProxy: true,
-      client: 'web_embedded',
-    })
-
-    res.json({ proxyUrl, runtimeArgs, results })
+  app.get('/api/platforms', (_req, res) => {
+    res.json(platformManager.getRegisteredPlatforms())
   })
+
+  app.post('/api/parse', async (req, res, next) => {
+    try {
+      const url = req.body?.url || req.query.url
+      if (!isValidHttpUrl(url)) return res.status(400).json({ error: 'URL tidak valid' })
+      res.json(await platformManager.parseUrl(url))
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  async function handleAnalyze(req, res, next) {
+    try {
+      const url = req.query.url || req.body?.url
+      if (!isValidHttpUrl(url)) return res.status(400).json({ error: 'URL tidak valid' })
+      const data = await platformManager.parseUrl(url)
+      res.json(normalizeAnalyze(data))
+    } catch (error) {
+      next(error)
+    }
+  }
+
+  app.post('/api/analyze', handleAnalyze)
+  app.post('/api/info', handleAnalyze)
+  app.get('/api/analyze', handleAnalyze)
+
+  async function handleDownload(req, res) {
+    const url = req.query.url || req.body?.url
+    if (!isValidHttpUrl(url)) {
+      return res.status(400).json({ error: 'URL tidak valid' })
+    }
+
+    const platformId = platformManager.detectPlatform(url)
+    if (!platformManager.platforms.has(platformId)) {
+      return res.status(400).json({
+        error: 'URL tidak didukung. Gunakan link TikTok, YouTube, atau Instagram.',
+      })
+    }
+
+    const events = []
+    const pushProgress = (event) => {
+      events.push({ type: 'progress', ...event })
+    }
+
+    pushProgress({ status: 'Detecting platform...', progress: 5 })
+
+    try {
+      const parsed = await platformManager.parseUrl(url)
+      pushProgress({
+        status: `Detected: ${parsed.platformId} - ${parsed.contentType}`,
+        progress: 10,
+        platform: parsed.platformId,
+        contentType: parsed.contentType,
+      })
+      pushProgress({ status: 'Fetching content...', progress: 20 })
+
+      const clientOptions =
+        req.body?.options && typeof req.body.options === 'object' ? req.body.options : {}
+      const result = await platformManager.download(url, {
+        ...clientOptions,
+        remoteOnly: true,
+        downloadDir: galionHomeDir,
+        onProgress: (progress = {}) => {
+          pushProgress({
+            ...progress,
+            status: progress.status || 'Downloading...',
+            progress: 20 + (Number(progress.progress) || 0) * 0.6,
+          })
+        },
+      })
+
+      if (!result || result.success === false) {
+        const message = result?.error || 'Gagal memproses download'
+        events.push({ type: 'error', message })
+        return res.status(502).json({ error: message, events })
+      }
+
+      const persisted = await persistResultToStorage(result)
+      pushProgress({ status: 'Complete!', progress: 100 })
+      events.push({ type: 'complete', result: persisted })
+      res.json({ status: 'complete', events, result: persisted })
+    } catch (error) {
+      const message = error.message || 'Gagal memproses download'
+      events.push({ type: 'error', message })
+      res.status(error.status || 502).json({ error: message, events })
+    }
+  }
+
+  app.post('/api/download', handleDownload)
+  app.get('/api/download', handleDownload)
 
   app.post('/api/youtube/formats', async (req, res) => {
     const url = req.body?.url
@@ -1060,10 +1045,9 @@ export async function createGateway() {
       })
     }
 
-    const result = await runYtDlp(
-      resolveYtDlpPath(),
+    const result = await runYouTubeYtDlp(
       ['--dump-json', '--no-warnings', '--no-playlist', '--', url],
-      { timeoutMs: 90 * 1000 },
+      { timeoutMs: 120 * 1000 },
     )
     if (result.code !== 0) {
       return res.status(502).json({
@@ -1177,12 +1161,12 @@ export async function createGateway() {
           ? formatId
           : hasAudio
             ? formatId
-            : `${formatId}+bestaudio/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best`
+            : `${formatId}+bestaudio[ext=m4a]/bestaudio/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best`
         args.push('-f', selector, '--merge-output-format', container)
       }
       args.push('--', url)
 
-      const run = await runYtDlp(resolveYtDlpPath(), args, { timeoutMs: 10 * 60 * 1000 })
+      const run = await runYouTubeYtDlp(args, { timeoutMs: 270 * 1000 })
       if (run.code !== 0) {
         cleanup()
         return res.status(502).json({
