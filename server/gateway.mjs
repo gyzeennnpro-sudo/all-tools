@@ -1,8 +1,10 @@
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import express from 'express'
 import cors from 'cors'
 import archiver from 'archiver'
@@ -252,6 +254,199 @@ function prepareBundledBinaries() {
     const currentPath = process.env.PATH || ''
     process.env.PATH = [...uniqueDirs, currentPath].filter(Boolean).join(path.delimiter)
   }
+}
+
+function findUsqueBinary() {
+  if (process.env.USQUE_PATH) return process.env.USQUE_PATH
+  if (process.platform !== 'linux') return null
+  const candidates = []
+  if (process.env.GALION_BIN_DIR) {
+    candidates.push(path.join(process.env.GALION_BIN_DIR, 'usque'))
+  }
+  const serverDir = path.dirname(fileURLToPath(import.meta.url))
+  candidates.push(path.join(serverDir, '..', 'bin', 'usque'))
+  candidates.push(path.join(process.cwd(), 'bin', 'usque'))
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate
+    } catch {}
+  }
+  return null
+}
+
+async function ensureUsqueExecutable(candidate) {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK)
+    return candidate
+  } catch {}
+  const targetDir = path.join(os.tmpdir(), 'all-tools', 'bin')
+  await fs.ensureDir(targetDir)
+  const target = path.join(targetDir, 'usque')
+  const sourceStat = await fs.stat(candidate)
+  try {
+    const targetStat = await fs.stat(target)
+    fs.accessSync(target, fs.constants.X_OK)
+    if (targetStat.size === sourceStat.size) return target
+  } catch {}
+  await fs.copy(candidate, target)
+  await fs.chmod(target, 0o755)
+  return target
+}
+
+function runUsqueCommand(executable, args, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn(executable, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+      finish({ code: -1, stdout, stderr: `${stderr}\nWaktu habis`.trim() })
+    }, timeoutMs)
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString()
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString()
+    })
+    child.on('error', (error) => finish({ code: -1, stdout, stderr: `${stderr}\n${error.message}`.trim() }))
+    child.on('close', (code) => finish({ code, stdout, stderr }))
+  })
+}
+
+function findFreeLocalPort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.unref()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      const port = typeof address === 'object' && address ? address.port : 0
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+function waitForLocalPort(port, timeoutMs, isAlive) {
+  const started = Date.now()
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const attempt = () => {
+      if (!isAlive()) return finish(false)
+      const socket = net.connect({ host: '127.0.0.1', port })
+      socket.setTimeout(1000)
+      let retried = false
+      const retry = () => {
+        if (retried) return
+        retried = true
+        socket.destroy()
+        if (Date.now() - started > timeoutMs) return finish(false)
+        setTimeout(attempt, 200)
+      }
+      socket.once('connect', () => {
+        socket.destroy()
+        finish(true)
+      })
+      socket.once('error', retry)
+      socket.once('timeout', retry)
+    }
+    attempt()
+  })
+}
+
+let usqueProcess = null
+let usqueProxyUrl = null
+let usqueProxyPromise = null
+
+async function startUsqueProxy(binaryPath) {
+  const executable = await ensureUsqueExecutable(binaryPath)
+  const configDir = path.join(os.tmpdir(), 'all-tools', 'usque')
+  const configPath = path.join(configDir, 'config.json')
+  await fs.ensureDir(configDir)
+  let configReady = false
+  try {
+    const stat = await fs.stat(configPath)
+    configReady = stat.size > 100
+  } catch {}
+  if (!configReady) {
+    const registered = await runUsqueCommand(
+      executable,
+      ['register', '-c', configPath, '--accept-tos', '-n', 'all-tools'],
+      25000,
+    )
+    if (registered.code !== 0) {
+      throw new Error(`registrasi WARP gagal: ${registered.stderr.trim().slice(-200)}`)
+    }
+  }
+
+  const port = await findFreeLocalPort()
+  const child = spawn(
+    executable,
+    ['socks', '--http2', '-b', '127.0.0.1', '-p', String(port), '-c', configPath],
+    { windowsHide: true, stdio: 'ignore' },
+  )
+  let spawnError = ''
+  child.once('error', (error) => {
+    spawnError = error.message
+  })
+
+  const ready = await waitForLocalPort(port, 10000, () => child.exitCode === null && !spawnError)
+  if (!ready) {
+    try {
+      child.kill('SIGKILL')
+    } catch {}
+    throw new Error(`proxy WARP tidak siap${spawnError ? `: ${spawnError}` : ''}`)
+  }
+
+  usqueProcess = child
+  usqueProxyUrl = `socks5h://127.0.0.1:${port}`
+  child.once('exit', () => {
+    if (usqueProcess === child) {
+      usqueProcess = null
+      usqueProxyUrl = null
+      usqueProxyPromise = null
+    }
+  })
+  return usqueProxyUrl
+}
+
+function ensureYouTubeProxy() {
+  const configuredProxy = process.env.YOUTUBE_PROXY_URL || process.env.YTDLP_PROXY
+  if (configuredProxy) return Promise.resolve(configuredProxy)
+  const binaryPath = findUsqueBinary()
+  if (!binaryPath) return Promise.resolve(null)
+  if (usqueProxyUrl && usqueProcess && usqueProcess.exitCode === null) {
+    return Promise.resolve(usqueProxyUrl)
+  }
+  if (!usqueProxyPromise) {
+    usqueProxyPromise = startUsqueProxy(binaryPath).catch((error) => {
+      console.error('YouTube proxy tidak tersedia:', error.message)
+      usqueProxyPromise = null
+      return null
+    })
+  }
+  return usqueProxyPromise
+}
+
+function getYouTubeRuntimeArgs() {
+  const nodeMajor = Number(String(process.versions.node || '').split('.')[0])
+  if (nodeMajor >= 22 && process.execPath) {
+    return ['--js-runtimes', `node:${process.execPath}`]
+  }
+  return []
 }
 
 function normalizeAnalyze(data) {
@@ -720,63 +915,88 @@ export async function createGateway() {
   app.get('/api/youtube/diag', async (req, res) => {
     if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
     const url = 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
-    const baseArgs = ['--dump-json', '--no-playlist', '--no-warnings', '--', url]
-    const nodeRuntime = `node:${process.execPath}`
-    const ladder = 'youtube:player_client=default,tv_downgraded,web_embedded,mweb,android_vr'
-    const tests = [
-      { name: 'baseline', extra: [] },
-      { name: 'nodejs', extra: ['--js-runtimes', nodeRuntime] },
-      { name: 'nodejs-ladder', extra: ['--js-runtimes', nodeRuntime, '--extractor-args', ladder] },
-      ...['android_vr', 'web_embedded', 'tv_simply', 'ios', 'mweb', 'tv_downgraded', 'web_safari', 'tv_samsung'].map((client) => ({
-        name: `nodejs-${client}`,
-        extra: ['--js-runtimes', nodeRuntime, '--extractor-args', `youtube:player_client=${client}`],
-      })),
-    ]
-    const results = []
-    for (const test of tests) {
-      const started = Date.now()
-      const run = await runYtDlp(resolveYtDlpPath(), [...test.extra, ...baseArgs], { timeoutMs: 30000 })
-      let summary = null
-      if (run.code === 0) {
+    const proxyStarted = Date.now()
+    const proxyUrl = await ensureYouTubeProxy()
+    const proxyMs = Date.now() - proxyStarted
+    const runtimeArgs = getYouTubeRuntimeArgs()
+    const results = {}
+
+    if (proxyUrl) {
+      const fmtStart = Date.now()
+      const fmtRun = await runYtDlp(
+        resolveYtDlpPath(),
+        [...runtimeArgs, '--proxy', proxyUrl, '--dump-json', '--no-warnings', '--no-playlist', '--', url],
+        { timeoutMs: 60000 },
+      )
+      let formatsSummary = null
+      if (fmtRun.code === 0) {
         try {
-          const info = JSON.parse(run.stdout)
-          const format = info.formats?.[0] || {}
-          summary = {
+          const info = JSON.parse(fmtRun.stdout)
+          formatsSummary = {
             title: info.title,
             formats: info.formats?.length,
-            firstFormat: `${format.format_id}:${format.ext}:${format.height || ''}:${format.vcodec || ''}:${format.acodec || ''}`,
+            heights: [...new Set((info.formats || []).map((f) => f.height).filter(Boolean))],
           }
         } catch {
-          summary = { parseError: true, length: run.stdout.length }
+          formatsSummary = { parseError: true, length: fmtRun.stdout.length }
         }
       }
-      results.push({
-        name: test.name,
-        code: run.code,
-        ms: Date.now() - started,
-        errors: (run.errorMessages || []).slice(-4).map((line) => line.slice(0, 300)),
-        summary,
-      })
+      results.formatsViaProxy = {
+        code: fmtRun.code,
+        ms: Date.now() - fmtStart,
+        errors: (fmtRun.errorMessages || []).slice(-2).map((line) => line.slice(0, 300)),
+        summary: formatsSummary,
+      }
+
+      const dlDir = path.join(os.tmpdir(), 'all-tools', 'usque-diag')
+      await fs.remove(dlDir)
+      await fs.ensureDir(dlDir)
+      const dlStart = Date.now()
+      const marker = YTDLP_FILE_MARKER
+      const dlRun = await runYtDlp(
+        resolveYtDlpPath(),
+        [
+          ...runtimeArgs,
+          '--proxy',
+          proxyUrl,
+          '--no-warnings',
+          '--no-playlist',
+          '-f',
+          '18',
+          '-o',
+          path.join(dlDir, '%(title)s [%(id)s].%(ext)s'),
+          '--print',
+          `after_move:${marker}%(filepath)s`,
+          '--',
+          url,
+        ],
+        { timeoutMs: 120000 },
+      )
+      const dlFile = (dlRun.files || [])[0]
+      let dlSize = 0
+      if (dlFile) {
+        try {
+          dlSize = (await fs.stat(dlFile)).size
+        } catch {}
+      }
+      results.downloadViaProxy = {
+        code: dlRun.code,
+        ms: Date.now() - dlStart,
+        file: dlFile ? path.basename(dlFile) : null,
+        size: dlSize,
+        errors: (dlRun.errorMessages || []).slice(-2).map((line) => line.slice(0, 300)),
+      }
+      await fs.remove(dlDir).catch(() => {})
     }
-    const time = await new Promise((resolve) => {
-      const child = spawn(process.execPath, ['--version'], { windowsHide: true })
-      let out = ''
-      child.stdout.on('data', (chunk) => (out += chunk.toString()))
-      child.on('close', () => resolve(out.trim()))
-      child.on('error', () => resolve('error'))
-    })
-    let tmpStats = null
-    try {
-      const st = await fs.statfs(os.tmpdir())
-      tmpStats = { bsize: st.bsize, blocks: st.blocks, bfree: st.bfree, bavail: st.bavail }
-    } catch {}
+
     res.json({
       platform: process.platform,
       node: process.version,
-      execPath: process.execPath,
-      nodeVersion: time,
-      ytdlp: resolveYtDlpPath(),
-      tmpStats,
+      runtimeArgs,
+      usqueBinary: findUsqueBinary(),
+      configuredProxy: Boolean(process.env.YOUTUBE_PROXY_URL || process.env.YTDLP_PROXY),
+      proxyUrl,
+      proxyMs,
       results,
     })
   })
