@@ -957,42 +957,52 @@ export async function createGateway() {
     const rawId = String(req.query.id || '')
     const id = /^[A-Za-z0-9_-]{11}$/.test(rawId) ? rawId : 'jNQXAC9IVRw'
     const url = `https://www.youtube.com/watch?v=${id}`
-    const clients = [
-      'ios_producer',
-      'ios_music',
-      'android_music',
-      'tv_embedded',
-      'tv_simply',
-      'web_embedded',
-      'mweb',
-      'android_vr',
+    await ensureYouTubeProxy()
+    const sourceConfig = path.join(os.tmpdir(), 'all-tools', 'usque', 'config.json')
+    const binaryPath = findUsqueBinary()
+    if (!binaryPath) return res.json({ error: 'usque tidak ditemukan' })
+    const executable = await ensureUsqueExecutable(binaryPath)
+    const modes = [
+      { label: 'http2-dual', flags: ['--http2'] },
+      { label: 'http2-ipv4', flags: ['--http2', '-S'] },
+      { label: 'http2-ipv6', flags: ['--http2', '-F'] },
+      { label: 'h3-dual', flags: [] },
+      { label: 'h3-ipv4', flags: ['-S'] },
     ]
-    const summarize = (run, ms) => {
-      if (run.code === 0) {
-        let info = null
+    const results = []
+    for (const mode of modes) {
+      const configDir = path.join(os.tmpdir(), 'all-tools', `usque-${mode.label}`)
+      await fs.ensureDir(configDir)
+      const configPath = path.join(configDir, 'config.json')
+      await fs.copy(sourceConfig, configPath).catch(() => {})
+      const port = await findFreeLocalPort()
+      const child = spawn(
+        executable,
+        ['socks', ...mode.flags, '-b', '127.0.0.1', '-p', String(port), '-c', configPath],
+        { windowsHide: true, stdio: 'ignore' },
+      )
+      let spawnError = ''
+      child.once('error', (error) => {
+        spawnError = error.message
+      })
+      const ready = await waitForLocalPort(port, 10000, () => child.exitCode === null && !spawnError)
+      if (!ready) {
         try {
-          info = JSON.parse(run.stdout)
+          child.kill('SIGKILL')
         } catch {}
-        return { ok: true, ms, title: info?.title, formats: info?.formats?.length || 0 }
+        results.push({ mode: mode.label, ready: false, spawnError })
+        await fs.remove(configDir).catch(() => {})
+        continue
       }
-      return {
-        ok: false,
-        ms,
-        errors: (run.errorMessages || [])
-          .slice(-2)
-          .map((line) => line.replace(/\s+/g, ' ').slice(0, 180)),
-      }
-    }
-    const runtimeArgs = getYouTubeRuntimeArgs()
-    const matrix = []
-    for (const client of clients) {
       const started = Date.now()
       const run = await runYtDlp(
         resolveYtDlpPath(),
         [
-          ...runtimeArgs,
+          ...getYouTubeRuntimeArgs(),
           '--extractor-args',
-          `youtube:player_client=${client}`,
+          'youtube:player_client=ios_producer',
+          '--proxy',
+          `socks5h://127.0.0.1:${port}`,
           '--dump-json',
           '--no-warnings',
           '--no-playlist',
@@ -1001,32 +1011,28 @@ export async function createGateway() {
         ],
         { timeoutMs: 20000 },
       )
-      matrix.push({ client, mode: 'direct', ...summarize(run, Date.now() - started) })
-    }
-    const proxyUrl = await ensureYouTubeProxy()
-    if (proxyUrl) {
-      for (const client of clients) {
-        const started = Date.now()
-        const run = await runYtDlp(
-          resolveYtDlpPath(),
-          [
-            ...runtimeArgs,
-            '--extractor-args',
-            `youtube:player_client=${client}`,
-            '--proxy',
-            proxyUrl,
-            '--dump-json',
-            '--no-warnings',
-            '--no-playlist',
-            '--',
-            url,
-          ],
-          { timeoutMs: 20000 },
-        )
-        matrix.push({ client, mode: 'proxy', ...summarize(run, Date.now() - started) })
+      let summary
+      if (run.code === 0) {
+        let formats = 0
+        try {
+          formats = JSON.parse(run.stdout).formats?.length || 0
+        } catch {}
+        summary = { ok: true, formats }
+      } else {
+        summary = {
+          ok: false,
+          errors: (run.errorMessages || [])
+            .slice(-1)
+            .map((line) => line.replace(/\s+/g, ' ').slice(0, 180)),
+        }
       }
+      results.push({ mode: mode.label, ms: Date.now() - started, ...summary })
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+      await fs.remove(configDir).catch(() => {})
     }
-    res.json({ id, proxyUrl, matrix })
+    res.json({ id, results })
   })
 
   app.use(
