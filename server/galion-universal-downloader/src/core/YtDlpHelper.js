@@ -233,14 +233,14 @@ export function runYtDlp(executable, args, options = {}) {
 export function formatYtDlpError(run, fallback = 'Download gagal') {
   const messages = run?.errorMessages || [];
   if (run?.timedOut) {
-    return 'Waktu download habis. Coba lagi atau gunakan kualitas yang lebih rendah.';
+    return 'Waktu download habis. Coba lagi atau pilih kualitas yang lebih rendah.';
   }
   if (run?.spawnError?.code === 'ENOENT' || messages.some((line) => /ENOENT/i.test(line))) {
     return 'yt-dlp tidak ditemukan. Pastikan yt-dlp sudah terpasang dan masuk ke PATH.';
   }
 
   const relevant = messages.filter((line) =>
-    /ERROR:|error|failed|fail|unavailable|private|login|rate.?limit|cookies|unsupported|not found/i.test(line)
+    /ERROR:|error|failed|fail|unavailable|private|login|rate.?limit|cookies|unsupported|not found|sign in|http error|not available/i.test(line)
   );
   const raw = (relevant.length ? relevant[relevant.length - 1] : messages[messages.length - 1]) || fallback;
   const message = raw
@@ -248,20 +248,35 @@ export function formatYtDlpError(run, fallback = 'Download gagal') {
     .replace(/^\[[^\]]+\]\s*/, '')
     .trim();
 
-  if (/login required|requires authentication|rate.?limit|cookies|sign in/i.test(message)) {
-    return 'Konten membutuhkan login atau dibatasi oleh platform. Coba lagi beberapa saat lagi.';
-  }
-  if (/private|unavailable|not available|does not exist|removed/i.test(message)) {
+  if (/private video|video is private|has been removed|has been deleted|does not exist|members-only|join this channel/i.test(message)) {
     return 'Konten tidak tersedia, bersifat privat, atau sudah dihapus.';
   }
-  if (/age.?restricted/i.test(message)) {
+  if (/age.?restricted|confirm your age|age verification/i.test(message)) {
     return 'Konten dibatasi usia dan tidak dapat diunduh tanpa login.';
   }
   if (/unsupported url/i.test(message)) {
     return 'URL tidak didukung oleh platform downloader.';
   }
+  if (/sign in to confirm|not a bot|login required|requires authentication|use --cookies|po.?token/i.test(message)) {
+    return 'Platform sedang membatasi akses sementara. Coba lagi beberapa saat lagi.';
+  }
+  if (/http error 429|too many requests|rate.?limit/i.test(message)) {
+    return 'Terlalu banyak permintaan ke platform. Tunggu sebentar lalu coba lagi.';
+  }
+  if (/requested format is not available|no video formats found/i.test(message)) {
+    return 'Format yang dipilih tidak tersedia. Coba pilih format lain.';
+  }
+  if (/unavailable|not available/i.test(message)) {
+    return 'Konten tidak tersedia, bersifat privat, atau sudah dihapus.';
+  }
+  if (/http error 403|forbidden/i.test(message)) {
+    return 'Akses ke konten ditolak oleh platform. Coba lagi beberapa saat lagi.';
+  }
+  if (/unable to download|timed out|timeout|connection|network|name resolution|econn|socket|tls|ssl|proxy/i.test(message)) {
+    return 'Koneksi ke platform sedang bermasalah. Coba lagi beberapa saat lagi.';
+  }
 
-  return message || fallback;
+  return fallback;
 }
 
 export function getMediaType(filePath) {

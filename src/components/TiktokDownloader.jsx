@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import {
-  API_URL,
+  downloadMediaFile,
   downloadVideo,
+  downloadZipBlob,
   mediaFileUrl,
   proxyMediaUrl,
 } from '../services/downloaderApi'
 import gyzenIcon from '../assets/gyzen-icon.png'
+import DownloaderError from './DownloaderError'
 import DownloaderHeader from './DownloaderHeader'
 import DownloaderProfile from './DownloaderProfile'
 
@@ -97,7 +99,7 @@ function FormatCard({ file, label, duration, selected, onSelect }) {
 export default function TiktokDownloader() {
   const [url, setUrl] = useState('')
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(null)
   const [result, setResult] = useState(null)
   const [selectedFormat, setSelectedFormat] = useState('')
   const [zipping, setZipping] = useState(false)
@@ -107,14 +109,42 @@ export default function TiktokDownloader() {
     document.title = 'TikTok Downloader • All Tools GYZN'
   }, [])
 
-  const handleSubmit = async (event) => {
+  const clearError = () => setError(null)
+  const showError = (message, { title = 'Terjadi kendala', retry = null } = {}) => {
+    setError({ title, message, retry })
+  }
+
+  const analyzeUrl = async (targetUrl) => {
+    clearError()
+    setLoading(true)
+    try {
+      const response = await downloadVideo(targetUrl)
+      setResult(response.result || null)
+      const firstFormat = (response.result?.files || []).find(
+        (file) => file.type?.startsWith('video_') || file.type === 'audio',
+      )
+      setSelectedFormat(firstFormat?.type || '')
+      if (!response.result) throw new Error('Server tidak mengembalikan hasil.')
+    } catch (requestError) {
+      showError(requestError.message || 'Gagal memproses link TikTok.', {
+        title: 'Gagal memproses link',
+        retry: requestError.retryable === false ? null : () => analyzeUrl(targetUrl),
+      })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleSubmit = (event) => {
     event.preventDefault()
-    setError('')
+    if (loading) return
+    clearError()
     setResult(null)
     setSelectedFormat('')
 
+    const targetUrl = url.trim()
     try {
-      const parsed = new URL(url.trim())
+      const parsed = new URL(targetUrl)
       const hostname = parsed.hostname.toLowerCase()
       const isTikTokHost =
         hostname === 'tiktok.com' ||
@@ -125,24 +155,11 @@ export default function TiktokDownloader() {
         throw new Error()
       }
     } catch {
-      setError('Masukkan URL TikTok yang diawali http:// atau https://')
+      showError('Masukkan URL TikTok yang diawali http:// atau https://', { title: 'Link tidak valid' })
       return
     }
 
-    setLoading(true)
-    try {
-      const response = await downloadVideo(url.trim())
-      setResult(response.result || null)
-      const firstFormat = (response.result?.files || []).find(
-        (file) => file.type?.startsWith('video_') || file.type === 'audio',
-      )
-      setSelectedFormat(firstFormat?.type || '')
-      if (!response.result) setError('Server tidak mengembalikan hasil.')
-    } catch (requestError) {
-      setError(requestError.message)
-    } finally {
-      setLoading(false)
-    }
+    analyzeUrl(targetUrl)
   }
 
   const metadata = result?.metadata || {}
@@ -164,15 +181,16 @@ export default function TiktokDownloader() {
 
   const downloadFile = async (file, fallbackName) => {
     if (!file?.url || downloadingPath) return
-    setError('')
+    clearError()
     setDownloadingPath(file.path || file.url)
     try {
-      const response = await fetch(file.url)
-      if (!response.ok) throw new Error('Gagal mengunduh file. Coba lagi.')
-      const blob = await response.blob()
+      const blob = await downloadMediaFile(file.url)
       saveBlob(blob, fileNameFromPath(file.path, fallbackName))
     } catch (requestError) {
-      setError(requestError.message || 'Gagal mengunduh file.')
+      showError(requestError.message || 'Gagal mengunduh file.', {
+        title: 'Gagal mengunduh file',
+        retry: requestError.retryable === false ? null : () => downloadFile(file, fallbackName),
+      })
     } finally {
       setDownloadingPath('')
     }
@@ -180,7 +198,7 @@ export default function TiktokDownloader() {
 
   const downloadPhotoZip = async () => {
     if (!imageFiles.length || zipping) return
-    setError('')
+    clearError()
     setZipping(true)
 
     try {
@@ -193,31 +211,16 @@ export default function TiktokDownloader() {
         }))
       const useRemote = remoteFiles.length === imageFiles.length && remoteFiles.length > 0
 
-      let response
-      if (useRemote) {
-        response = await fetch(`${API_URL}/api/zip`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ files: remoteFiles, name: 'tiktok' }),
-        })
-      } else {
-        if (!folder) throw new Error('Folder foto tidak ditemukan.')
-        response = await fetch(`${API_URL}/api/zip?path=${encodeURIComponent(folder)}`)
-      }
-
-      if (!response.ok) {
-        let message = 'Gagal membuat file ZIP.'
-        try {
-          const data = await response.json()
-          if (data?.error) message = data.error
-        } catch {}
-        throw new Error(message)
-      }
-      const blob = await response.blob()
+      const blob = await downloadZipBlob(
+        useRemote ? { files: remoteFiles, name: 'tiktok' } : { folder },
+      )
       const zipName = `${folder?.split('/').filter(Boolean).pop() || 'tiktok'}.zip`
       saveBlob(blob, zipName)
     } catch (requestError) {
-      setError(requestError.message || 'Gagal membuat file ZIP.')
+      showError(requestError.message || 'Gagal membuat file ZIP.', {
+        title: 'Gagal membuat file ZIP',
+        retry: requestError.retryable === false ? null : () => downloadPhotoZip(),
+      })
     } finally {
       setZipping(false)
     }
@@ -258,7 +261,14 @@ export default function TiktokDownloader() {
         ) : 'Download'}
       </button>
 
-      {error && <p className="downloader-error" role="alert">{error}</p>}
+      {error && (
+        <DownloaderError
+          title={error.title}
+          message={error.message}
+          onRetry={error.retry && !loading && !downloadingPath && !zipping ? error.retry : undefined}
+          onDismiss={clearError}
+        />
+      )}
 
       {result && (
         <section className="downloader-result">

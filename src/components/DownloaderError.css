@@ -1,0 +1,142 @@
+.downloader-error-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  border-radius: 16px;
+  background:
+    radial-gradient(120% 150% at 0% 0%, rgba(239, 68, 68, 0.22), transparent 62%),
+    rgba(43, 12, 18, 0.94);
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.32);
+  animation: downloader-error-in 180ms ease-out;
+}
+
+.downloader-error-icon {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+}
+
+.downloader-error-icon svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.downloader-error-body {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 4px;
+}
+
+.downloader-error-title {
+  font-size: 0.88rem;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #fecaca;
+}
+
+.downloader-error-message {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: #fecaca;
+  overflow-wrap: anywhere;
+}
+
+.downloader-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.downloader-error-retry,
+.downloader-error-dismiss {
+  min-height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.downloader-error-retry {
+  border: 1px solid rgba(252, 165, 165, 0.5);
+  background: rgba(239, 68, 68, 0.24);
+  color: #ffffff;
+}
+
+.downloader-error-retry svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.downloader-error-retry:hover {
+  background: rgba(239, 68, 68, 0.38);
+}
+
+.downloader-error-dismiss {
+  border: 1px solid transparent;
+  background: transparent;
+  color: #fecaca;
+}
+
+.downloader-error-dismiss:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.downloader-error-retry:active,
+.downloader-error-dismiss:active {
+  transform: scale(0.97);
+}
+
+.downloader-error-retry:focus-visible,
+.downloader-error-dismiss:focus-visible {
+  outline: 2px solid #fca5a5;
+  outline-offset: 2px;
+}
+
+@keyframes downloader-error-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .downloader-error-card {
+    animation: none;
+  }
+
+  .downloader-error-retry,
+  .downloader-error-dismiss {
+    transition: none;
+  }
+}

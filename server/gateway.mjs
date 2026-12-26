@@ -283,13 +283,26 @@ async function ensureUsqueExecutable(candidate) {
   await fs.ensureDir(targetDir)
   const target = path.join(targetDir, 'usque')
   const sourceStat = await fs.stat(candidate)
+  const targetReady = async () => {
+    try {
+      const targetStat = await fs.stat(target)
+      fs.accessSync(target, fs.constants.X_OK)
+      return targetStat.size === sourceStat.size
+    } catch {
+      return false
+    }
+  }
+  if (await targetReady()) return target
+  const tempTarget = `${target}.${process.pid}-${crypto.randomBytes(3).toString('hex')}`
   try {
-    const targetStat = await fs.stat(target)
-    fs.accessSync(target, fs.constants.X_OK)
-    if (targetStat.size === sourceStat.size) return target
-  } catch {}
-  await fs.copy(candidate, target)
-  await fs.chmod(target, 0o755)
+    await fs.copy(candidate, tempTarget)
+    await fs.chmod(tempTarget, 0o755)
+    await fs.rename(tempTarget, target)
+  } catch (error) {
+    await fs.remove(tempTarget).catch(() => {})
+    if (await targetReady()) return target
+    throw error
+  }
   return target
 }
 
@@ -367,36 +380,24 @@ function waitForLocalPort(port, timeoutMs, isAlive) {
   })
 }
 
-let usqueProcess = null
-let usqueProxyUrl = null
-let usqueProxyPromise = null
-
-async function startUsqueProxy(binaryPath) {
-  const executable = await ensureUsqueExecutable(binaryPath)
-  const configDir = path.join(os.tmpdir(), 'all-tools', 'usque')
-  const configPath = path.join(configDir, 'config.json')
+async function startIsolatedUsqueProxy(executable, configDir) {
   await fs.ensureDir(configDir)
-  let configReady = false
-  try {
-    const stat = await fs.stat(configPath)
-    configReady = stat.size > 100
-  } catch {}
-  if (!configReady) {
-    const registered = await runUsqueCommand(
-      executable,
-      ['register', '-c', configPath, '--accept-tos', '-n', 'all-tools'],
-      25000,
-    )
-    if (registered.code !== 0) {
-      throw new Error(`registrasi WARP gagal: ${registered.stderr.trim().slice(-200)}`)
-    }
+  const configPath = path.join(configDir, 'config.json')
+  await fs.remove(configPath).catch(() => {})
+  const registered = await runUsqueCommand(
+    executable,
+    ['register', '-c', configPath, '--accept-tos', '-n', 'all-tools'],
+    20000,
+  )
+  if (registered.code !== 0) {
+    throw new Error(`registrasi WARP gagal: ${registered.stderr.trim().slice(-200)}`)
   }
 
   const port = await findFreeLocalPort()
   const child = spawn(
     executable,
     ['socks', '--http2', '-b', '127.0.0.1', '-p', String(port), '-c', configPath],
-    { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] },
   )
   let spawnError = ''
   child.once('error', (error) => {
@@ -417,34 +418,14 @@ async function startUsqueProxy(binaryPath) {
     throw new Error(`proxy WARP tidak siap${spawnError ? `: ${spawnError}` : ''}`)
   }
 
-  usqueProcess = child
-  usqueProxyUrl = `socks5h://127.0.0.1:${port}`
-  child.once('exit', () => {
-    if (usqueProcess === child) {
-      usqueProcess = null
-      usqueProxyUrl = null
-      usqueProxyPromise = null
-    }
-  })
-  return usqueProxyUrl
-}
-
-function ensureYouTubeProxy() {
-  const configuredProxy = process.env.YOUTUBE_PROXY_URL || process.env.YTDLP_PROXY
-  if (configuredProxy) return Promise.resolve(configuredProxy)
-  const binaryPath = findUsqueBinary()
-  if (!binaryPath) return Promise.resolve(null)
-  if (usqueProxyUrl && usqueProcess && usqueProcess.exitCode === null) {
-    return Promise.resolve(usqueProxyUrl)
+  return {
+    proxyUrl: `socks5h://127.0.0.1:${port}`,
+    close: () => {
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+    },
   }
-  if (!usqueProxyPromise) {
-    usqueProxyPromise = startUsqueProxy(binaryPath).catch((error) => {
-      console.error('YouTube proxy tidak tersedia:', error.message)
-      usqueProxyPromise = null
-      return null
-    })
-  }
-  return usqueProxyPromise
 }
 
 function getYouTubeRuntimeArgs() {
@@ -466,43 +447,89 @@ function buildYouTubeYtDlpArgs(extraArgs, proxyUrl) {
   return [...args, ...extraArgs]
 }
 
-async function resetUsqueProxy({ rotate = false } = {}) {
-  if (usqueProcess) {
-    try {
-      usqueProcess.kill('SIGKILL')
-    } catch {}
+function isRetryableYouTubeFailure(run) {
+  if (!run || run.code === 0) return false
+  if (run.timedOut || run.spawnError) return true
+  const text = (run.errorMessages || []).join('\n')
+  return !/private video|video is private|has been removed|has been deleted|does not exist|members-only|join this channel|age.?restricted|confirm your age|requested format is not available|no video formats found|unsupported url/i.test(
+    text,
+  )
+}
+
+function formatYouTubeError(run, fallback) {
+  const message = formatYtDlpError(run, fallback)
+  if (message.startsWith('Platform sedang membatasi akses')) {
+    return 'YouTube sedang membatasi akses sementara dari server. Coba lagi beberapa saat lagi.'
   }
-  usqueProcess = null
-  usqueProxyUrl = null
-  usqueProxyPromise = null
-  if (rotate && !process.env.YOUTUBE_PROXY_URL && !process.env.YTDLP_PROXY) {
-    await fs
-      .remove(path.join(os.tmpdir(), 'all-tools', 'usque', 'config.json'))
-      .catch(() => {})
-  }
+  return message
 }
 
 async function runYouTubeYtDlp(extraArgs, options = {}) {
-  const { timeoutMs = 120 * 1000, proxyAttemptTimeoutMs = 30 * 1000 } = options
+  const {
+    timeoutMs = 120 * 1000,
+    proxyAttemptTimeoutMs = 30 * 1000,
+    outputDir = null,
+  } = options
   const deadline = Date.now() + timeoutMs
   const directReserveMs = 15 * 1000
+  const configuredProxy = process.env.YOUTUBE_PROXY_URL || process.env.YTDLP_PROXY || ''
+  const binaryPath = configuredProxy ? null : findUsqueBinary()
+  const executable = binaryPath ? await ensureUsqueExecutable(binaryPath).catch(() => null) : null
+  const proxyAttempts = configuredProxy ? 2 : executable ? 5 : 0
+  const sessionRoot = path.join(
+    os.tmpdir(),
+    'all-tools',
+    'youtube-proxy',
+    `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+  )
 
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (attempt > 0) await resetUsqueProxy({ rotate: true })
-    const remainingForProxy = deadline - Date.now() - directReserveMs
-    if (remainingForProxy < 5000) break
-    const proxyUrl = await ensureYouTubeProxy()
-    if (!proxyUrl) break
-    const proxyRun = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs, proxyUrl), {
-      timeoutMs: Math.min(remainingForProxy, proxyAttemptTimeoutMs),
-    })
-    if (proxyRun.code === 0) return proxyRun
+  const clearOutput = async () => {
+    if (outputDir) await fs.emptyDir(outputDir).catch(() => {})
   }
 
-  await resetUsqueProxy()
+  let lastRun = null
+  try {
+    for (let attempt = 0; attempt < proxyAttempts; attempt += 1) {
+      const remainingForProxy = deadline - Date.now() - directReserveMs
+      if (remainingForProxy < 5000) break
+
+      let proxyUrl = configuredProxy
+      let closeProxy = () => {}
+      let configDir = null
+      if (!proxyUrl) {
+        configDir = path.join(sessionRoot, `attempt-${attempt}`)
+        try {
+          const session = await startIsolatedUsqueProxy(executable, configDir)
+          proxyUrl = session.proxyUrl
+          closeProxy = session.close
+        } catch (error) {
+          console.error(`YouTube proxy attempt ${attempt + 1} gagal:`, error.message)
+          await fs.remove(configDir).catch(() => {})
+          continue
+        }
+      }
+
+      try {
+        if (lastRun) await clearOutput()
+        const proxyRun = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs, proxyUrl), {
+          timeoutMs: Math.min(remainingForProxy, proxyAttemptTimeoutMs),
+        })
+        lastRun = proxyRun
+        if (proxyRun.code === 0) return proxyRun
+        if (!isRetryableYouTubeFailure(proxyRun)) return proxyRun
+      } finally {
+        closeProxy()
+        if (configDir) await fs.remove(configDir).catch(() => {})
+      }
+    }
+  } finally {
+    await fs.remove(sessionRoot).catch(() => {})
+  }
+
+  await clearOutput()
   const remaining = deadline - Date.now()
   if (remaining < 1000) {
-    return { code: -1, files: [], errorMessages: ['Waktu habis'] }
+    return { code: -1, files: [], errorMessages: ['Waktu habis'], timedOut: true }
   }
 
   return runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs), {
@@ -952,89 +979,6 @@ export async function createGateway() {
   app.get('/api/files/*splat', handleFiles)
   app.get('/api/media', handleMedia)
 
-  app.get('/api/youtube/debug', async (req, res) => {
-    if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
-    const rawId = String(req.query.id || '')
-    const id = /^[A-Za-z0-9_-]{11}$/.test(rawId) ? rawId : 'jNQXAC9IVRw'
-    const url = `https://www.youtube.com/watch?v=${id}`
-    await ensureYouTubeProxy()
-    const sourceConfig = path.join(os.tmpdir(), 'all-tools', 'usque', 'config.json')
-    const binaryPath = findUsqueBinary()
-    if (!binaryPath) return res.json({ error: 'usque tidak ditemukan' })
-    const executable = await ensureUsqueExecutable(binaryPath)
-    const modes = [
-      { label: 'http2-dual', flags: ['--http2'] },
-      { label: 'http2-ipv4', flags: ['--http2', '-S'] },
-      { label: 'http2-ipv6', flags: ['--http2', '-F'] },
-      { label: 'h3-dual', flags: [] },
-      { label: 'h3-ipv4', flags: ['-S'] },
-    ]
-    const results = []
-    for (const mode of modes) {
-      const configDir = path.join(os.tmpdir(), 'all-tools', `usque-${mode.label}`)
-      await fs.ensureDir(configDir)
-      const configPath = path.join(configDir, 'config.json')
-      await fs.copy(sourceConfig, configPath).catch(() => {})
-      const port = await findFreeLocalPort()
-      const child = spawn(
-        executable,
-        ['socks', ...mode.flags, '-b', '127.0.0.1', '-p', String(port), '-c', configPath],
-        { windowsHide: true, stdio: 'ignore' },
-      )
-      let spawnError = ''
-      child.once('error', (error) => {
-        spawnError = error.message
-      })
-      const ready = await waitForLocalPort(port, 10000, () => child.exitCode === null && !spawnError)
-      if (!ready) {
-        try {
-          child.kill('SIGKILL')
-        } catch {}
-        results.push({ mode: mode.label, ready: false, spawnError })
-        await fs.remove(configDir).catch(() => {})
-        continue
-      }
-      const started = Date.now()
-      const run = await runYtDlp(
-        resolveYtDlpPath(),
-        [
-          ...getYouTubeRuntimeArgs(),
-          '--extractor-args',
-          'youtube:player_client=ios_producer',
-          '--proxy',
-          `socks5h://127.0.0.1:${port}`,
-          '--dump-json',
-          '--no-warnings',
-          '--no-playlist',
-          '--',
-          url,
-        ],
-        { timeoutMs: 20000 },
-      )
-      let summary
-      if (run.code === 0) {
-        let formats = 0
-        try {
-          formats = JSON.parse(run.stdout).formats?.length || 0
-        } catch {}
-        summary = { ok: true, formats }
-      } else {
-        summary = {
-          ok: false,
-          errors: (run.errorMessages || [])
-            .slice(-1)
-            .map((line) => line.replace(/\s+/g, ' ').slice(0, 180)),
-        }
-      }
-      results.push({ mode: mode.label, ms: Date.now() - started, ...summary })
-      try {
-        child.kill('SIGKILL')
-      } catch {}
-      await fs.remove(configDir).catch(() => {})
-    }
-    res.json({ id, results })
-  })
-
   app.use(
     '/api',
     rateLimit({
@@ -1042,6 +986,11 @@ export async function createGateway() {
       limit: Number(process.env.RATE_LIMIT_MAX || 100),
       standardHeaders: 'draft-7',
       legacyHeaders: false,
+      handler: (_req, res) => {
+        res.status(429).json({
+          error: 'Terlalu banyak permintaan dalam waktu singkat. Tunggu beberapa menit lalu coba lagi.',
+        })
+      },
     }),
   )
 
@@ -1165,7 +1114,7 @@ export async function createGateway() {
     )
     if (result.code !== 0) {
       return res.status(502).json({
-        error: formatYtDlpError(result, 'Gagal membaca format YouTube'),
+        error: formatYouTubeError(result, 'Gagal membaca format YouTube'),
       })
     }
 
@@ -1283,11 +1232,12 @@ export async function createGateway() {
       const run = await runYouTubeYtDlp(args, {
         timeoutMs: 270 * 1000,
         proxyAttemptTimeoutMs: 120 * 1000,
+        outputDir,
       })
       if (run.code !== 0) {
         cleanup()
         return res.status(502).json({
-          error: formatYtDlpError(run, 'Gagal mengunduh YouTube'),
+          error: formatYouTubeError(run, 'Gagal mengunduh YouTube'),
         })
       }
 
@@ -1528,7 +1478,13 @@ export async function createGateway() {
       res.destroy()
       return
     }
-    res.status(status).json({ error: error.message || 'Internal server error' })
+    if (error.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Format permintaan tidak valid.' })
+      return
+    }
+    res.status(status).json({
+      error: error.message || 'Server mengalami kendala. Coba lagi beberapa saat lagi.',
+    })
   })
 
   return app

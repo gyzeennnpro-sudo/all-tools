@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react'
 import {
-  API_URL,
+  downloadMediaFile,
   downloadVideo,
   downloadYouTubeFormat,
+  downloadZipBlob,
   fileUrl,
   getYouTubeFormats,
   mediaFileUrl,
   proxyMediaUrl,
 } from '../services/downloaderApi'
 import gyzenIcon from '../assets/gyzen-icon.png'
+import DownloaderError from './DownloaderError'
 import DownloaderHeader from './DownloaderHeader'
 import DownloaderProfile from './DownloaderProfile'
 
@@ -63,7 +65,7 @@ export default function PlatformDownloader({ platform }) {
   const config = platforms[platform]
   const [url, setUrl] = useState('')
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(null)
   const [result, setResult] = useState(null)
   const [selectedPath, setSelectedPath] = useState('')
   const [downloading, setDownloading] = useState(false)
@@ -78,35 +80,21 @@ export default function PlatformDownloader({ platform }) {
     document.title = `${config.title} • All Tools GYZN`
   }, [config.title])
 
-  const handleSubmit = async (event) => {
-    event.preventDefault()
-    setError('')
-    setResult(null)
-    setSelectedPath('')
-    setDownloadingPath('')
-    setYoutubeFormats(null)
-    setAnalyzedUrl('')
+  const clearError = () => setError(null)
+  const showError = (message, { title = 'Terjadi kendala', retry = null } = {}) => {
+    setError({ title, message, retry })
+  }
 
-    try {
-      const parsed = new URL(url.trim())
-      const hostname = parsed.hostname.toLowerCase()
-      if (!['http:', 'https:'].includes(parsed.protocol) ||
-          !config.host.some((host) => hostname === host || hostname.endsWith(`.${host}`))) {
-        throw new Error()
-      }
-    } catch {
-      setError(config.error)
-      return
-    }
-
+  const analyzeUrl = async (targetUrl) => {
+    clearError()
     setLoading(true)
     try {
       if (platform === 'youtube') {
-        const formats = await getYouTubeFormats(url.trim())
+        const formats = await getYouTubeFormats(targetUrl)
         if (!formats.video?.length && !formats.audio?.length) {
           throw new Error('Format YouTube tidak ditemukan untuk video ini.')
         }
-        setAnalyzedUrl(url.trim())
+        setAnalyzedUrl(targetUrl)
         setFormatTab(formats.video?.length ? 'video' : 'audio')
         setYoutubeFormats(formats)
         setResult({ metadata: {
@@ -117,7 +105,7 @@ export default function PlatformDownloader({ platform }) {
         } })
         return
       }
-      const response = await downloadVideo(url.trim())
+      const response = await downloadVideo(targetUrl)
       const nextResult = response.result || null
       setResult(nextResult)
       const files = nextResult?.files || []
@@ -126,12 +114,41 @@ export default function PlatformDownloader({ platform }) {
         return file.type?.startsWith('video') || file.type === 'audio' || file.type?.startsWith('image')
       })
       setSelectedPath(first?.path || '')
-      if (!nextResult) setError('Tidak ada hasil yang diterima dari server.')
+      if (!nextResult) throw new Error('Tidak ada hasil yang diterima dari server.')
     } catch (requestError) {
-      setError(requestError.message)
+      showError(requestError.message || 'Gagal memproses link.', {
+        title: platform === 'youtube' ? 'Gagal mengambil info video' : 'Gagal memproses link',
+        retry: requestError.retryable === false ? null : () => analyzeUrl(targetUrl),
+      })
     } finally {
       setLoading(false)
     }
+  }
+
+  const handleSubmit = (event) => {
+    event.preventDefault()
+    if (loading) return
+    clearError()
+    setResult(null)
+    setSelectedPath('')
+    setDownloadingPath('')
+    setYoutubeFormats(null)
+    setAnalyzedUrl('')
+
+    const targetUrl = url.trim()
+    try {
+      const parsed = new URL(targetUrl)
+      const hostname = parsed.hostname.toLowerCase()
+      if (!['http:', 'https:'].includes(parsed.protocol) ||
+          !config.host.some((host) => hostname === host || hostname.endsWith(`.${host}`))) {
+        throw new Error()
+      }
+    } catch {
+      showError(config.error, { title: 'Link tidak valid' })
+      return
+    }
+
+    analyzeUrl(targetUrl)
   }
 
   const metadata = result?.metadata || {}
@@ -172,18 +189,18 @@ export default function PlatformDownloader({ platform }) {
     ? selected.url
     : coverUrl || (!isAudio ? selected?.url : null)
 
-  const handleDownload = async () => {
-    if (!selected?.url || downloading) return
-    setError('')
+  const handleDownload = async (file = selected) => {
+    if (!file?.url || downloading) return
+    clearError()
     setDownloading(true)
     try {
-      const response = await fetch(selected.url)
-      if (!response.ok) throw new Error('Gagal mengunduh file. Coba lagi.')
-      const blob = await response.blob()
-      const filename = selected.path?.replaceAll('\\', '/').split('/').pop() || 'download'
-      saveBlob(blob, filename)
+      const blob = await downloadMediaFile(file.url)
+      saveBlob(blob, fileNameFromPath(file.path, 'download'))
     } catch (requestError) {
-      setError(requestError.message || 'Gagal mengunduh file.')
+      showError(requestError.message || 'Gagal mengunduh file.', {
+        title: 'Gagal mengunduh file',
+        retry: requestError.retryable === false ? null : () => handleDownload(file),
+      })
     } finally {
       setDownloading(false)
     }
@@ -192,14 +209,19 @@ export default function PlatformDownloader({ platform }) {
   const handleFormatDownload = async (formatId, kind, container = kind === 'audio' ? 'm4a' : 'mp4', hasAudio = false) => {
     if (downloading) return
     const key = `${formatId}-${kind}-${container}`
-    setError('')
+    clearError()
     setDownloading(true)
     setDownloadingKey(key)
     try {
       const { blob, name } = await downloadYouTubeFormat(analyzedUrl || url.trim(), formatId, kind, container, hasAudio)
       saveBlob(blob, name || 'youtube-download')
     } catch (requestError) {
-      setError(requestError.message || 'Gagal mengunduh format YouTube.')
+      showError(requestError.message || 'Gagal mengunduh format YouTube.', {
+        title: 'Gagal mengunduh dari YouTube',
+        retry: requestError.retryable === false
+          ? null
+          : () => handleFormatDownload(formatId, kind, container, hasAudio),
+      })
     } finally {
       setDownloading(false)
       setDownloadingKey('')
@@ -208,15 +230,16 @@ export default function PlatformDownloader({ platform }) {
 
   const downloadFile = async (file, fallbackName) => {
     if (!file?.url || downloadingPath || zipping) return
-    setError('')
+    clearError()
     setDownloadingPath(file.path || file.url)
     try {
-      const response = await fetch(file.url)
-      if (!response.ok) throw new Error('Gagal mengunduh file. Coba lagi.')
-      const blob = await response.blob()
+      const blob = await downloadMediaFile(file.url)
       saveBlob(blob, fileNameFromPath(file.path, fallbackName))
     } catch (requestError) {
-      setError(requestError.message || 'Gagal mengunduh file.')
+      showError(requestError.message || 'Gagal mengunduh file.', {
+        title: 'Gagal mengunduh file',
+        retry: requestError.retryable === false ? null : () => downloadFile(file, fallbackName),
+      })
     } finally {
       setDownloadingPath('')
     }
@@ -224,7 +247,7 @@ export default function PlatformDownloader({ platform }) {
 
   const downloadPhotoZip = async () => {
     if (!imageFiles.length || zipping) return
-    setError('')
+    clearError()
     setZipping(true)
     try {
       const folder = result?.outputDir || folderFromPath(imageFiles[0]?.path)
@@ -236,31 +259,16 @@ export default function PlatformDownloader({ platform }) {
         }))
       const useRemote = remoteFiles.length === imageFiles.length && remoteFiles.length > 0
 
-      let response
-      if (useRemote) {
-        response = await fetch(`${API_URL}/api/zip`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ files: remoteFiles, name: 'instagram' }),
-        })
-      } else {
-        if (!folder) throw new Error('Folder foto tidak ditemukan.')
-        response = await fetch(`${API_URL}/api/zip?path=${encodeURIComponent(folder)}`)
-      }
-
-      if (!response.ok) {
-        let message = 'Gagal membuat file ZIP.'
-        try {
-          const data = await response.json()
-          if (data?.error) message = data.error
-        } catch {}
-        throw new Error(message)
-      }
-      const blob = await response.blob()
+      const blob = await downloadZipBlob(
+        useRemote ? { files: remoteFiles, name: 'instagram' } : { folder },
+      )
       const zipName = `${folder?.split('/').filter(Boolean).pop() || 'instagram'}.zip`
       saveBlob(blob, zipName)
     } catch (requestError) {
-      setError(requestError.message || 'Gagal membuat file ZIP.')
+      showError(requestError.message || 'Gagal membuat file ZIP.', {
+        title: 'Gagal membuat file ZIP',
+        retry: requestError.retryable === false ? null : () => downloadPhotoZip(),
+      })
     } finally {
       setZipping(false)
     }
@@ -301,7 +309,14 @@ export default function PlatformDownloader({ platform }) {
         ) : 'Download'}
       </button>
 
-      {error && <p className="downloader-error" role="alert">{error}</p>}
+      {error && (
+        <DownloaderError
+          title={error.title}
+          message={error.message}
+          onRetry={error.retry && !loading && !downloading && !downloadingPath && !zipping ? error.retry : undefined}
+          onDismiss={clearError}
+        />
+      )}
 
       {result && (
         <section className="downloader-result">

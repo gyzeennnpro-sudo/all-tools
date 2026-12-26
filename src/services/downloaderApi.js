@@ -4,6 +4,9 @@ export const API_URL =
     ? 'http://localhost:3000'
     : '')
 
+const FORMATS_TIMEOUT_MS = 140 * 1000
+const DOWNLOAD_TIMEOUT_MS = 310 * 1000
+
 export function fileUrl(path) {
   if (!path) return null
   if (/^https?:\/\//i.test(path)) return path
@@ -27,58 +30,174 @@ export function mediaFileUrl(file) {
   return fileUrl(rawPath)
 }
 
-export async function analyzeVideo(url) {
-  const response = await fetch(
-    `${API_URL}/api/analyze?url=${encodeURIComponent(url)}`,
+function timeoutSignal(ms) {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined
+}
+
+function createDownloadError(message, { status = 0, retryable = true } = {}) {
+  const error = new Error(message)
+  error.status = status
+  error.retryable = retryable
+  return error
+}
+
+function isHtmlOrGatewayText(text) {
+  return /<!doctype|<html|<head|<body|bad gateway|service unavailable|gateway timeout|internal server error|request entity too large|error occurred while trying to proxy/i.test(
+    text,
   )
-  const data = await response.json()
+}
 
-  if (!response.ok) {
-    throw new Error(data.error || 'Gagal menganalisis URL')
+function isRetryableStatus(status) {
+  return status === 408 || status === 425 || status === 429 || status >= 500
+}
+
+function friendlyHttpError(status, serverMessage, fallback) {
+  const raw = typeof serverMessage === 'string' ? serverMessage.trim() : ''
+  const message = raw && raw.length <= 300 && !isHtmlOrGatewayText(raw) ? raw : ''
+  if (message) return message
+  if (status === 429) {
+    return 'Terlalu banyak permintaan dalam waktu singkat. Tunggu beberapa menit lalu coba lagi.'
   }
+  if (status === 408 || status === 504) {
+    return 'Server terlalu lama merespons. Coba lagi atau pilih kualitas yang lebih rendah.'
+  }
+  if (status === 413) {
+    return 'File terlalu besar untuk diproses server. Coba pilih kualitas yang lebih rendah.'
+  }
+  if (status === 404) return 'Konten atau file yang diminta tidak ditemukan.'
+  if (status >= 500) return 'Server sedang sibuk atau mengalami kendala. Coba lagi beberapa saat lagi.'
+  return fallback
+}
 
+function mapNetworkError(error) {
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+    return createDownloadError(
+      'Permintaan terlalu lama sehingga dihentikan. Coba lagi atau pilih kualitas yang lebih rendah.',
+    )
+  }
+  return createDownloadError(
+    'Tidak dapat terhubung ke server. Periksa koneksi internet lalu coba lagi.',
+  )
+}
+
+async function readResponsePayload(response) {
+  const text = await response.text().catch(() => '')
+  if (!text) return { data: null, text: '' }
+  try {
+    return { data: JSON.parse(text), text }
+  } catch {
+    return { data: null, text }
+  }
+}
+
+async function requestJson(url, options, fallback) {
+  let response
+  try {
+    response = await fetch(url, options)
+  } catch (error) {
+    throw mapNetworkError(error)
+  }
+  const { data, text } = await readResponsePayload(response)
+  if (!response.ok) {
+    const serverMessage = data?.error || data?.message || text
+    throw createDownloadError(friendlyHttpError(response.status, serverMessage, fallback), {
+      status: response.status,
+      retryable: isRetryableStatus(response.status),
+    })
+  }
+  if (!data || typeof data !== 'object') {
+    throw createDownloadError('Respons server tidak dapat dibaca. Coba lagi beberapa saat lagi.')
+  }
   return data
+}
+
+async function fetchBlob(url, options, fallback, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
+  let response
+  try {
+    response = await fetch(url, { ...options, signal: timeoutSignal(timeoutMs) })
+  } catch (error) {
+    throw mapNetworkError(error)
+  }
+  if (!response.ok) {
+    const { data, text } = await readResponsePayload(response)
+    const serverMessage = data?.error || data?.message || text
+    throw createDownloadError(friendlyHttpError(response.status, serverMessage, fallback), {
+      status: response.status,
+      retryable: isRetryableStatus(response.status),
+    })
+  }
+  let blob
+  try {
+    blob = await response.blob()
+  } catch (error) {
+    throw mapNetworkError(error)
+  }
+  if (!blob || blob.size === 0) {
+    throw createDownloadError('File yang diterima kosong. Coba lagi beberapa saat lagi.')
+  }
+  return blob
+}
+
+export async function analyzeVideo(url) {
+  return requestJson(
+    `${API_URL}/api/analyze?url=${encodeURIComponent(url)}`,
+    { signal: timeoutSignal(FORMATS_TIMEOUT_MS) },
+    'Gagal menganalisis URL',
+  )
 }
 
 export async function downloadVideo(url, options = {}) {
-  const response = await fetch(`${API_URL}/api/download`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, downloadFiles: true, options }),
-  })
-  let data = null
-  try {
-    data = await response.json()
-  } catch {
-    data = null
-  }
-
-  if (!response.ok) {
-    throw new Error(data?.error || 'Gagal mengunduh video')
-  }
-
-  return data
-}
-
-async function readJsonResponse(response, fallbackMessage) {
-  let data = null
-  try {
-    data = await response.json()
-  } catch {
-    data = null
-  }
-  if (!response.ok) throw new Error(data?.error || fallbackMessage)
-  if (!data) throw new Error(fallbackMessage)
-  return data
+  return requestJson(
+    `${API_URL}/api/download`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, downloadFiles: true, options }),
+      signal: timeoutSignal(DOWNLOAD_TIMEOUT_MS),
+    },
+    'Gagal mengunduh video',
+  )
 }
 
 export async function getYouTubeFormats(url) {
-  const response = await fetch(`${API_URL}/api/youtube/formats`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  })
-  return readJsonResponse(response, 'Gagal membaca format YouTube')
+  return requestJson(
+    `${API_URL}/api/youtube/formats`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal: timeoutSignal(FORMATS_TIMEOUT_MS),
+    },
+    'Gagal membaca format YouTube',
+  )
+}
+
+export async function downloadMediaFile(url, fallback = 'Gagal mengunduh file.') {
+  return fetchBlob(url, {}, fallback)
+}
+
+export async function downloadZipBlob({ files = null, name = 'download', folder = '' } = {}) {
+  if (Array.isArray(files) && files.length) {
+    return fetchBlob(
+      `${API_URL}/api/zip`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ files, name }),
+      },
+      'Gagal membuat file ZIP.',
+    )
+  }
+  if (!folder) {
+    throw createDownloadError('Folder foto tidak ditemukan.', { retryable: false })
+  }
+  return fetchBlob(
+    `${API_URL}/api/zip?path=${encodeURIComponent(folder)}`,
+    {},
+    'Gagal membuat file ZIP.',
+  )
 }
 
 function filenameFromResponse(response, fallback) {
@@ -105,33 +224,55 @@ function filenameFromResponse(response, fallback) {
 }
 
 export async function downloadYouTubeFormat(url, formatId, kind, container, hasAudio = false) {
-  const response = await fetch(`${API_URL}/api/youtube/download`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, formatId, kind, container, hasAudio }),
-  })
+  let response
+  try {
+    response = await fetch(`${API_URL}/api/youtube/download`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, formatId, kind, container, hasAudio }),
+      signal: timeoutSignal(DOWNLOAD_TIMEOUT_MS),
+    })
+  } catch (error) {
+    throw mapNetworkError(error)
+  }
 
+  const contentType = response.headers.get('content-type') || ''
   if (!response.ok) {
+    const { data, text } = await readResponsePayload(response)
+    const serverMessage = data?.error || data?.message || text
+    throw createDownloadError(friendlyHttpError(response.status, serverMessage, 'Gagal mengunduh YouTube'), {
+      status: response.status,
+      retryable: isRetryableStatus(response.status),
+    })
+  }
+
+  if (contentType.includes('application/json')) {
     let data = null
     try {
       data = await response.json()
     } catch {
       data = null
     }
-    throw new Error(data?.error || 'Gagal mengunduh YouTube')
-  }
-
-  const contentType = response.headers.get('content-type') || ''
-  if (contentType.includes('application/json')) {
-    const data = await response.json()
-    if (!data?.path) throw new Error('Gagal mengunduh YouTube')
-    const fileResponse = await fetch(fileUrl(data.path))
-    if (!fileResponse.ok) throw new Error('File hasil download belum tersedia.')
-    const blob = await fileResponse.blob()
+    if (!data?.path) {
+      throw createDownloadError('Hasil download tidak lengkap. Coba lagi beberapa saat lagi.')
+    }
+    const blob = await fetchBlob(
+      fileUrl(data.path),
+      {},
+      'File hasil download belum tersedia. Coba unduh ulang.',
+    )
     return { blob, name: data.name || `youtube-${kind}.${container}` }
   }
 
-  const blob = await response.blob()
+  let blob
+  try {
+    blob = await response.blob()
+  } catch (error) {
+    throw mapNetworkError(error)
+  }
+  if (!blob || blob.size === 0) {
+    throw createDownloadError('File yang diterima kosong. Coba lagi beberapa saat lagi.')
+  }
   const fallbackName = `youtube-${kind}.${container}`
   return { blob, name: filenameFromResponse(response, fallbackName) }
 }
