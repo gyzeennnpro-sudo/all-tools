@@ -44,8 +44,14 @@ export const TOOLS = [
   },
 ]
 
+import arianaBye from '../assets/sound/Ariana Grande - bye x Into You.m4a'
+import oneOfTheGirls from '../assets/sound/One Of The Girls.m4a'
+import daylight from '../assets/sound/Taylor Swift - Daylight.mp3'
+import hardToFaceReality from '../assets/sound/𝐻𝑎𝑟𝑑 2 𝑓𝑎𝑐𝑒 𝑟𝑒𝑎𝑙𝑖𝑡𝑦.m4a'
+
 export const TRACKS = [
-  { id: 1, title: 'Crimson Pulse', bpm: 92, rootHz: 110 },
-  { id: 2, title: 'Red Horizon', bpm: 105, rootHz: 130.81 },
-  { id: 3, title: 'GYZN Midnight', bpm: 86, rootHz: 98 },
+  { id: 1, title: 'Ariana Grande - bye x Into You', src: arianaBye },
+  { id: 2, title: 'One Of The Girls', src: oneOfTheGirls },
+  { id: 3, title: 'Taylor Swift - Daylight', src: daylight },
+  { id: 4, title: 'Hard 2 Face Reality', src: hardToFaceReality },
 ]

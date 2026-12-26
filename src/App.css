@@ -257,10 +257,12 @@
   width: 100%;
   height: 43px;
   gap: 8px;
-  padding: 12px;
+  align-items: center;
+  padding: 0 10px 0 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   background: var(--bg-surface);
+  box-sizing: border-box;
   transition:
     border-color 160ms ease,
     box-shadow 160ms ease,
@@ -303,6 +305,40 @@
 .downloader-search input:focus-visible {
   outline: 0;
   box-shadow: none;
+}
+
+.downloader-search-clear {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+}
+
+.downloader-search-clear-icon {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+
+.downloader-search-clear:hover {
+  color: #ffffff;
+  background: rgba(239, 68, 68, 0.28);
+}
+
+.downloader-search-clear:disabled {
+  cursor: default;
+  opacity: 0.45;
 }
 
 .search-button {
@@ -932,6 +968,7 @@
   object-fit: cover;
   object-position: center 22%;
   display: block;
+  filter: brightness(1.18) contrast(1.02) saturate(1.08);
 }
 
 .hero-scrim {
@@ -940,7 +977,7 @@
   background: linear-gradient(
     to top,
     var(--bg-base) 0%,
-    rgba(11, 5, 7, 0.62) 32%,
+    rgba(11, 5, 7, 0.02) 32%,
     rgba(11, 5, 7, 0) 100%
   );
   pointer-events: none;

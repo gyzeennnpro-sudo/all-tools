@@ -244,6 +244,20 @@ export default function TiktokDownloader() {
           aria-label="URL video TikTok"
           disabled={loading}
         />
+        {url && (
+          <button
+            type="button"
+            className="downloader-search-clear"
+            onClick={() => setUrl('')}
+            disabled={loading}
+            aria-label="Hapus link"
+            title="Hapus link"
+          >
+            <svg className="downloader-search-clear-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5" />
+            </svg>
+          </button>
+        )}
       </form>
 
       <button
