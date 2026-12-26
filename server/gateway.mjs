@@ -466,7 +466,7 @@ function buildYouTubeYtDlpArgs(extraArgs, proxyUrl) {
   return [...args, ...extraArgs]
 }
 
-function resetUsqueProxy() {
+async function resetUsqueProxy({ rotate = false } = {}) {
   if (usqueProcess) {
     try {
       usqueProcess.kill('SIGKILL')
@@ -475,25 +475,31 @@ function resetUsqueProxy() {
   usqueProcess = null
   usqueProxyUrl = null
   usqueProxyPromise = null
+  if (rotate && !process.env.YOUTUBE_PROXY_URL && !process.env.YTDLP_PROXY) {
+    await fs
+      .remove(path.join(os.tmpdir(), 'all-tools', 'usque', 'config.json'))
+      .catch(() => {})
+  }
 }
 
 async function runYouTubeYtDlp(extraArgs, options = {}) {
-  const { timeoutMs = 120 * 1000, proxyAttemptTimeoutMs = 45 * 1000 } = options
+  const { timeoutMs = 120 * 1000, proxyAttemptTimeoutMs = 30 * 1000 } = options
   const deadline = Date.now() + timeoutMs
+  const directReserveMs = 15 * 1000
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (attempt > 0) resetUsqueProxy()
-    const remainingForProxy = deadline - Date.now()
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (attempt > 0) await resetUsqueProxy({ rotate: true })
+    const remainingForProxy = deadline - Date.now() - directReserveMs
     if (remainingForProxy < 5000) break
     const proxyUrl = await ensureYouTubeProxy()
     if (!proxyUrl) break
     const proxyRun = await runYtDlp(resolveYtDlpPath(), buildYouTubeYtDlpArgs(extraArgs, proxyUrl), {
       timeoutMs: Math.min(remainingForProxy, proxyAttemptTimeoutMs),
     })
-    if (proxyRun.code === 0 || proxyRun.timedOut) return proxyRun
+    if (proxyRun.code === 0) return proxyRun
   }
 
-  resetUsqueProxy()
+  await resetUsqueProxy()
   const remaining = deadline - Date.now()
   if (remaining < 1000) {
     return { code: -1, files: [], errorMessages: ['Waktu habis'] }
