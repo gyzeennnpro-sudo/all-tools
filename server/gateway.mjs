@@ -952,6 +952,83 @@ export async function createGateway() {
   app.get('/api/files/*splat', handleFiles)
   app.get('/api/media', handleMedia)
 
+  app.get('/api/youtube/debug', async (req, res) => {
+    if (req.query.key !== 'gyzn-diag-9f3a') return res.status(404).json({ error: 'not found' })
+    const rawId = String(req.query.id || '')
+    const id = /^[A-Za-z0-9_-]{11}$/.test(rawId) ? rawId : 'jNQXAC9IVRw'
+    const url = `https://www.youtube.com/watch?v=${id}`
+    const clients = [
+      'ios_producer',
+      'ios_music',
+      'android_music',
+      'tv_embedded',
+      'tv_simply',
+      'web_embedded',
+      'mweb',
+      'android_vr',
+    ]
+    const summarize = (run, ms) => {
+      if (run.code === 0) {
+        let info = null
+        try {
+          info = JSON.parse(run.stdout)
+        } catch {}
+        return { ok: true, ms, title: info?.title, formats: info?.formats?.length || 0 }
+      }
+      return {
+        ok: false,
+        ms,
+        errors: (run.errorMessages || [])
+          .slice(-2)
+          .map((line) => line.replace(/\s+/g, ' ').slice(0, 180)),
+      }
+    }
+    const runtimeArgs = getYouTubeRuntimeArgs()
+    const matrix = []
+    for (const client of clients) {
+      const started = Date.now()
+      const run = await runYtDlp(
+        resolveYtDlpPath(),
+        [
+          ...runtimeArgs,
+          '--extractor-args',
+          `youtube:player_client=${client}`,
+          '--dump-json',
+          '--no-warnings',
+          '--no-playlist',
+          '--',
+          url,
+        ],
+        { timeoutMs: 20000 },
+      )
+      matrix.push({ client, mode: 'direct', ...summarize(run, Date.now() - started) })
+    }
+    const proxyUrl = await ensureYouTubeProxy()
+    if (proxyUrl) {
+      for (const client of clients) {
+        const started = Date.now()
+        const run = await runYtDlp(
+          resolveYtDlpPath(),
+          [
+            ...runtimeArgs,
+            '--extractor-args',
+            `youtube:player_client=${client}`,
+            '--proxy',
+            proxyUrl,
+            '--dump-json',
+            '--no-warnings',
+            '--no-playlist',
+            '--',
+            url,
+          ],
+          { timeoutMs: 20000 },
+        )
+        matrix.push({ client, mode: 'proxy', ...summarize(run, Date.now() - started) })
+      }
+    }
+    res.json({ id, proxyUrl, matrix })
+  })
+
   app.use(
     '/api',
     rateLimit({
